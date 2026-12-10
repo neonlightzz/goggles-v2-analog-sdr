@@ -1300,9 +1300,9 @@ int main(int argc, char **argv) {
     if (g_watch) g_bw10 = 0;
     g_sub = g_bw10 ? SUB_SIZE_10 : SUB_SIZE_20;
     init_ring_geometry();
-    printf("sdr_analog_live v10 (true ring 0xFAD76780, %d MHz, %s, %s)\n",
+    printf("sdr_analog_live (ring 0xFAD76780, %d MHz, %s, %s)\n",
            g_bw10 ? 10 : 20, g_watch ? "Watch Mode 0x41" : "scan 0x66",
-           g_fast ? "FAST: integer line-locked interlaced skip-line" : "v9 burst: streaming copy+FM, NEON render");
+           g_fast ? "FAST: integer line-locked interlaced skip-line" : "burst: streaming copy+FM, NEON render");
     signal(SIGINT, handle_sig);
     signal(SIGTERM, handle_sig);
     pin_cpu(0);
