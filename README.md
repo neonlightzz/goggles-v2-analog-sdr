@@ -168,6 +168,10 @@ Tips that saved a lot of time:
 | `fast_int.h` | Pure-integer NEON kernels: FM demodulator, line measurement, PAL to RGB |
 | `run_analog.sh` | Safe launcher with automatic cleanup |
 
+## License
+
+MIT License, copyright (c) 2026 NeonLightzz. See [LICENSE](LICENSE).
+
 ## Disclaimer
 
 This is an independent hobby project, not affiliated with or endorsed by DJI. It runs unofficial code on your goggles: use it at your own risk. Make sure receiving analog video this way is allowed where you live.
