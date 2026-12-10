@@ -1,0 +1,4 @@
+# build outputs and captures
+sdr_analog_live
+*.ppm
+*.bin

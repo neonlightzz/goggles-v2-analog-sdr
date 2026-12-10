@@ -1,0 +1,871 @@
+// Fast mode (-F): follow the DMA ring on its 1 ms grid, PLL-lock to PAL lines, copy and decode only
+// the wanted odd frame lines (field 1 -> even rows, field 2 -> odd rows), push the LCD in V-blanking.
+#include "fast_int.h"
+
+#define FW_N       992
+#define FW_PRE     28
+#define FW_IN      (FW_N + 1)
+#define L_NOM_Q16  64424509LL                  // 983.04 samples/line in Q16
+#define SC_INC32   1239729657u                 // subcarrier phase per sample, 2^32 = 2*pi
+#define BAM_135    24576
+#define FRAME_LINES 625
+#define DOOMED_US  110
+
+static inline int64_t now_us64(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000000 + ts.tv_nsec / 1000;
+}
+
+// The DMA writes 1 ms slots on a fixed grid, but pauses ~3 ms every ~20 ms and resumes at slot 0.
+// Slot starts are stamped on that grid, a = round((t - t_ref) / 1 ms), so sample indices survive pauses.
+// The start marker is a word 0x6000 bytes in: slot 0's first 0x5A00 bytes are also rewritten when idle.
+#define TRK_MARK_OFF 0x6000u
+
+typedef struct {
+    int64_t a;
+    int64_t t;
+    uint32_t mark, first, last0;
+    int complete;
+} slot_t;
+
+typedef struct {
+    const uint8_t *ring;
+    const volatile uint32_t *r32;
+    int bps;
+    uint32_t sub_bytes;
+    int delta_us;
+    size_t mark_w[3], first_w[3], last_w[3];
+    slot_t sl[3];
+    int64_t t_ref;
+    int have_ref;
+    int64_t t_last_poll, t_last_start;
+    int64_t a_cmax;
+    long starts, ambiguous, partial, jumps, offgrid;
+    int64_t pend_ts;
+} trk_t;
+
+static void trk_reset(trk_t *t) {
+    t->delta_us = (int)((uint64_t)TRK_MARK_OFF * 1000u / t->sub_bytes);
+    for (int i = 0; i < 3; i++) {
+        t->mark_w[i] = SUB_START_W[i] + TRK_MARK_OFF / 4;
+        t->first_w[i] = SUB_START_W[i];
+        t->last_w[i] = SUB_END_W[i];
+        t->sl[i].a = -1;
+        t->sl[i].complete = 0;
+        t->sl[i].mark = t->r32[t->mark_w[i]];
+    }
+    t->have_ref = 0;
+    t->pend_ts = 0;
+    t->a_cmax = -1;
+    t->t_last_poll = now_us64();
+    t->t_last_start = t->t_last_poll;
+}
+
+static inline int trk_find(const trk_t *t, int64_t a) {
+    for (int r = 0; r < 3; r++)
+        if (t->sl[r].complete && t->sl[r].a == a) return r;
+    return -1;
+}
+
+static void trk_poll(trk_t *t) {
+    int64_t now = now_us64();
+    int64_t lo = t->t_last_poll - t->delta_us - 40, hi = now - t->delta_us + 40;
+    int64_t gap = now - t->t_last_poll;
+    t->t_last_poll = now;
+    for (int r = 0; r < 3; r++) {
+        uint32_t v = t->r32[t->mark_w[r]];
+        slot_t *s = &t->sl[r];
+        if (v != s->mark) {
+            s->mark = v;
+            s->first = t->r32[t->first_w[r]];
+            s->last0 = t->r32[t->last_w[r]];
+            s->complete = 0;
+            s->a = -1;
+            t->starts++;
+            t->t_last_start = now;
+            g_last_cycle_tick = (uint32_t)(now / 1000);
+            if (!t->have_ref) {
+                if (gap < 150) {
+                    t->t_ref = now - t->delta_us - 1000000;
+                    t->have_ref = 1;
+                } else {
+                    continue;
+                }
+            }
+            if (gap < 150) {
+                int64_t ts = now - t->delta_us;
+                int64_t kk = (ts - t->t_ref + 500) / 1000;
+                int64_t err = ts - (t->t_ref + kk * 1000);
+                if (err > 150 || err < -150) {
+                    // A single off-grid start is a spurious write; a second one on the same new grid is a real jump.
+                    int64_t dp = t->pend_ts ? (ts - t->pend_ts) % 1000 : 999;
+                    if (dp < 0) dp += 1000;
+                    if (t->pend_ts && ts - t->pend_ts >= 800 && ts - t->pend_ts < 20000 && (dp <= 150 || dp >= 850)) {
+                        t->t_ref += err;
+                        t->jumps++;
+                        t->pend_ts = 0;
+                        for (int q = 0; q < 3; q++) if (q != r) { t->sl[q].a = -1; t->sl[q].complete = 0; }
+                        t->a_cmax = -1;
+                    } else {
+                        if (!t->pend_ts || ts - t->pend_ts >= 800) t->pend_ts = ts;
+                        t->offgrid++;
+                        continue;
+                    }
+                } else {
+                    t->pend_ts = 0;
+                }
+            }
+            int64_t k0 = (lo - t->t_ref + 999) / 1000, k1 = (hi - t->t_ref) / 1000;
+            int64_t a = -1;
+            if (k0 == k1) a = k0;
+            else if (k1 > k0) {
+                int64_t prev = t->sl[(r + 2) % 3].a;
+                if (prev >= k0 - 1 && prev + 1 <= k1 && prev + 1 >= k0) a = prev + 1;
+            }
+            if (a < 0) { t->ambiguous++; continue; }
+            s->a = a;
+            s->t = t->t_ref + a * 1000;
+            if (gap < 150) {
+                int64_t err = (now - t->delta_us) - s->t;
+                t->t_ref += err / 16;
+            }
+        } else if (!s->complete && s->a >= 0 && now >= s->t + 1030) {
+            if (t->r32[t->last_w[r]] != s->last0) {
+                s->complete = 1;
+                if (s->a > t->a_cmax) t->a_cmax = s->a;
+            } else if (now > s->t + 1500) {
+                s->a = -1;
+                t->partial++;
+            }
+        }
+    }
+}
+
+// the first word is rewritten the instant a slot restarts
+static inline int trk_intact(const trk_t *t, int r) {
+    return t->r32[t->first_w[r]] == t->sl[r].first && t->r32[t->mark_w[r]] == t->sl[r].mark;
+}
+
+static const int16_t *trk_copy(const trk_t *t, int64_t s, int n, uint8_t *dst, int *r0, int *r1) {
+    int64_t a0 = s / DECIM_SAMPLES, a1 = (s + n - 1) / DECIM_SAMPLES;
+    int q0 = trk_find(t, a0), q1 = (a1 == a0) ? q0 : trk_find(t, a1);
+    *r0 = q0;
+    *r1 = q1;
+    if (q0 < 0 || q1 < 0) return NULL;
+    uint32_t off = (uint32_t)(s - a0 * DECIM_SAMPLES) * (uint32_t)t->bps;
+    uint32_t b0 = (uint32_t)q0 * t->sub_bytes + off;
+    uint32_t al = b0 & ~63u, lead = b0 - al;
+    uint32_t nb = (uint32_t)n * (uint32_t)t->bps;
+    if (a1 == a0) {
+        vldm_copy(dst, t->ring + al, (lead + nb + 63u) & ~63u);
+    } else {
+        uint32_t part1 = (uint32_t)(q0 + 1) * t->sub_bytes - al;
+        vldm_copy(dst, t->ring + al, part1);
+        uint32_t rest = lead + nb - part1;
+        vldm_copy(dst + part1, t->ring + (uint32_t)q1 * t->sub_bytes, (rest + 63u) & ~63u);
+    }
+    return (const int16_t *)(dst + lead);
+}
+
+static int16_t g_fy0[IMG_H], g_fyn[IMG_H];
+
+static void fast_disp_init(void) {
+    memset(g_fyn, 0, sizeof(g_fyn));
+    for (int fy = VIEW_H - 1; fy >= 0; fy--) {
+        int sy = (fy * IMG_H) / VIEW_H;
+        g_fy0[sy] = (int16_t)fy;
+        g_fyn[sy]++;
+    }
+}
+
+// PLDW 128 B ahead: the framebuffer is cached and every store miss waits for a DRAM read;
+// prefetching for write overlaps those reads (~50 -> ~32 us per bob row).
+static inline void row_store_pf(uint32_t *d, const uint32_t *s, int nw, int pf_bytes) {
+    const uint8_t *pd = (const uint8_t *)d;
+    for (int i = 0; i < nw; i += 16) {
+        __builtin_prefetch(pd + i * 4 + pf_bytes, 1, 0);
+        uint32x4_t a = vld1q_u32(s + i), b = vld1q_u32(s + i + 4), c = vld1q_u32(s + i + 8), e = vld1q_u32(s + i + 12);
+        vst1q_u32(d + i, a); vst1q_u32(d + i + 4, b); vst1q_u32(d + i + 8, c); vst1q_u32(d + i + 12, e);
+    }
+}
+
+// r1 = r0 + 1 in bob view: a field line covers its own row and the one below.
+static void fast_blit_src(disp_ctx_t *dc, const uint32_t *src, int r0, int r1) {
+    if (r1 >= IMG_H) r1 = IMG_H - 1;
+    for (int sx = 0; sx < IMG_W; sx += 4) {
+        uint32x4_t p = vld1q_u32(src + sx);
+        uint32x4x2_t z = vzipq_u32(p, p);
+        vst1q_u32(g_rowexp + sx * 2, z.val[0]);
+        vst1q_u32(g_rowexp + sx * 2 + 4, z.val[1]);
+    }
+    int y0 = g_fy0[r0], y1 = g_fy0[r1] + g_fyn[r1];
+    for (int y = y0; y < y1; y++)
+        row_store_pf(dc->fb + y * FB_W + VIEW_X0, g_rowexp, VIEW_W, 128);
+}
+
+static int g_view_bob = 1;
+
+static inline void fast_blit_row(disp_ctx_t *dc, int row) {
+    fast_blit_src(dc, g_img[row], row, g_view_bob ? row + 1 : row);
+}
+
+// Rows of the finished field that were not decoded: average r-2/r+2 of this field, or
+// (weave view) take r-1/r+1 from the previous field.
+static int32_t g_row_fid[IMG_H];
+static uint32_t g_fillrow[IMG_W] __attribute__((aligned(16)));
+static long g_fill_avg = 0, g_fill_prev = 0, g_fill_none = 0;
+
+static void avg_rows(uint32_t *d, const uint32_t *a, const uint32_t *b) {
+    for (int x = 0; x < IMG_W; x += 4) {
+        uint8x16_t va = vreinterpretq_u8_u32(vld1q_u32(a + x));
+        uint8x16_t vb = vreinterpretq_u8_u32(vld1q_u32(b + x));
+        vst1q_u32(d + x, vreinterpretq_u32_u8(vrhaddq_u8(va, vb)));
+    }
+}
+
+static void fast_fill_field(disp_ctx_t *dc, int parity, int32_t fid) {
+    for (int r = parity; r < IMG_H; r += 2) {
+        if (g_row_fid[r] == fid) continue;
+        int up = (r >= 2 && g_row_fid[r - 2] == fid), dn = (r + 2 < IMG_H && g_row_fid[r + 2] == fid);
+        if (up && dn) {
+            avg_rows(g_fillrow, g_img[r - 2], g_img[r + 2]);
+            fast_blit_src(dc, g_fillrow, r, g_view_bob ? r + 1 : r);
+            g_fill_avg++;
+            continue;
+        }
+        if (!g_view_bob) {
+            int pu = (r >= 1 && g_row_fid[r - 1] == fid - 1), pd = (r + 1 < IMG_H && g_row_fid[r + 1] == fid - 1);
+            if (pu && pd) { avg_rows(g_fillrow, g_img[r - 1], g_img[r + 1]); fast_blit_src(dc, g_fillrow, r, r); g_fill_prev++; continue; }
+            if (pu || pd) { fast_blit_src(dc, g_img[pu ? r - 1 : r + 1], r, r); g_fill_prev++; continue; }
+        }
+        g_fill_none++;
+    }
+}
+
+static int64_t g_t_hud_us = 0;
+static int g_fast_pushes = 0;
+static int64_t g_push_max_us = 0, g_hud_max_us = 0;
+static long g_push_slow = 0;
+static void fast_push(disp_ctx_t *dc) {
+    int64_t t0 = now_us64();
+    if (t0 - g_t_hud_us >= 1000000) {
+        g_t_hud_us = t0;
+        draw_hud_side(dc->fb);
+        int64_t th = now_us64() - t0;
+        if (th > g_hud_max_us) g_hud_max_us = th;
+    }
+    dc->mem_sync(dc->mem_handle, 1);
+    int64_t t1 = now_us64();
+    dc->disp_push(dc->disp_handle, dc->plane_id, dc->fb_desc);
+    int64_t t2 = now_us64();
+    if (t2 - t0 > g_push_max_us) g_push_max_us = t2 - t0;
+    if (t2 - t0 > 2000) g_push_slow++;
+    g_sync_ms_sum += (t1 - t0) * 1e-3;
+    g_push_ms_sum += (t2 - t1) * 1e-3;
+    g_blit_n++;
+    g_fast_pushes++;
+}
+
+static void merge_luma_keep_chroma(uint32_t *dst, const uint32_t *lum) {
+    for (int x = 0; x < IMG_W; x += 8) {
+        uint8x8x4_t o = vld4_u8((const uint8_t *)(dst + x));
+        uint8x8x4_t n = vld4_u8((const uint8_t *)(lum + x));
+        // old luma ~ (29 B + 150 G + 77 R) >> 8
+        uint16x8_t yo = vmull_u8(o.val[0], vdup_n_u8(29));
+        yo = vmlal_u8(yo, o.val[1], vdup_n_u8(150));
+        yo = vmlal_u8(yo, o.val[2], vdup_n_u8(77));
+        int16x8_t d = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(n.val[1])),
+                                vreinterpretq_s16_u16(vshrq_n_u16(yo, 8)));
+        for (int c = 0; c < 3; c++) {
+            int16x8_t v = vaddq_s16(vreinterpretq_s16_u16(vmovl_u8(o.val[c])), d);
+            o.val[c] = vqmovun_s16(v);
+        }
+        o.val[3] = vdup_n_u8(255);
+        vst4_u8((uint8_t *)(dst + x), o);
+    }
+}
+
+typedef struct {
+    long rendered, measured, lost_late, stale, bad, noise, clipped;
+    long vlocks, vchecks_ok, vchecks_bad, hacq_ok, hacq_fail, resyncs, stalls;
+    long colour_lines, vpair_ok, vpair_bad, resync_acq, resync_vl, gap;
+    long dg_wide, dg_snap, dg_reacq, late_reacq, doomed;
+    int64_t us_copy, us_fm, us_meas, us_render, us_blit;
+    long prof_n;
+} fstat_t;
+
+static int64_t fast_acquire_h(const trk_t *t, uint8_t *cbuf, int16_t *afm, int *tip_out) {
+    int64_t a = t->a_cmax;
+    int64_t s0 = a * DECIM_SAMPLES;
+    const int n = DECIM_SAMPLES - 16;
+    int r0, r1;
+    const int16_t *iq = trk_copy(t, s0, n + 1, cbuf, &r0, &r1);
+    if (!iq) return -1;
+    if (t->bps == 4) fi_fm_1x(iq, afm, n);
+    else fi_fm_2x(iq, afm, n);
+    if (!trk_intact(t, r0)) return -1;
+    const int nb = n / 16;
+    static int32_t bm[DECIM_SAMPLES / 16];
+    int hist[64];
+    memset(hist, 0, sizeof(hist));
+    for (int j = 0; j < nb; j++) {
+        int32_t sacc = 0;
+        for (int k = 0; k < 16; k++) sacc += afm[16 * j + k];
+        bm[j] = sacc >> 4;
+        int b = (bm[j] + 32768) >> 10;
+        hist[b < 0 ? 0 : (b > 63 ? 63 : b)]++;
+    }
+    int acc = 0, bin = 16;
+    for (int b = 0; b < 64; b++) {
+        acc += hist[b];
+        if (acc * 20 >= nb) { bin = b; break; }
+    }
+    int tip = (bin << 10) - 32768 + 512;
+    int thr = tip + 3755;
+    int starts[128], np = 0;
+    int in_low = 0, j0 = 0;
+    for (int j = 0; j < nb && np < 128; j++) {
+        int low = bm[j] < thr;
+        if (low && !in_low) { j0 = j; in_low = 1; }
+        else if (!low && in_low) {
+            int w = j - j0;
+            if (w >= 3 && w <= 7) starts[np++] = j0;
+            in_low = 0;
+        }
+    }
+    for (int i = 0; i < np; i++) {
+        int ok1 = 0, ok2 = 0;
+        for (int k = i + 1; k < np; k++) {
+            int d = starts[k] - starts[i];
+            if (d >= 59 && d <= 64) ok1 = 1;
+            if (d >= 120 && d <= 126) ok2 = 1;
+        }
+        if (ok1 && ok2) {
+            int base = 16 * starts[i];
+            int e = base + 8;
+            for (int k = base - 16; k < base + 16; k++) {
+                if (k < 0 || k + 8 >= n) continue;
+                int m0 = (afm[k] + afm[k + 1] + afm[k + 2] + afm[k + 3]) >> 2;
+                int m1 = (afm[k + 4] + afm[k + 5] + afm[k + 6] + afm[k + 7]) >> 2;
+                if (m0 >= thr && m1 < thr) { e = k + 4; break; }
+            }
+            *tip_out = tip;
+            return s0 + 1 + e;
+        }
+    }
+    return -1;
+}
+
+static inline int16_t wrap16(int v) { return (int16_t)(uint16_t)(v & 0xFFFF); }
+
+static inline uint16_t sc_phase_bam(int64_t s) {
+    return (uint16_t)(((uint32_t)((uint64_t)s * SC_INC32)) >> 16);
+}
+
+static void run_fast(disp_ctx_t *dc, const uint8_t *ring, const volatile uint32_t *r32,
+                     int max_sec, const char *dump_ppm) {
+    fstat_t st;
+    memset(&st, 0, sizeof(st));
+    fi_init();
+    fast_disp_init();
+
+    uint8_t *cbuf = NULL;
+    int16_t *afm = NULL;
+    if (posix_memalign((void **)&cbuf, 64, 2 * SUB_SIZE_20 + 256) != 0) cbuf = NULL;
+    if (posix_memalign((void **)&afm, 64, sizeof(int16_t) * DECIM_SAMPLES + 64) != 0) afm = NULL;
+    static int16_t lfm[FW_N + 64] __attribute__((aligned(64)));
+    static uint32_t lumrow[IMG_W + 8] __attribute__((aligned(16)));
+    if (!cbuf || !afm) {
+        fprintf(stderr, "fast: alloc failed\n");
+        return;
+    }
+
+    trk_t tk;
+    memset(&tk, 0, sizeof(tk));
+    tk.ring = ring;
+    tk.r32 = r32;
+    tk.bps = g_bw10 ? 4 : 8;
+    tk.sub_bytes = (uint32_t)g_sub;
+    trk_reset(&tk);
+    int64_t acq_last = -1, t_prev_it = now_us64();
+    long jumps_seen = 0;
+
+    const int clip_sum_thr = (int)g_clip_rms;
+    enum { S_RING, S_ACQ, S_RUN } state = S_RING;
+    int64_t P = 0, L = L_NOM_Q16, Lc = 0;
+    int64_t Lc_pushed = -1;
+    int vlocked = 0;
+    int64_t Lc3 = 0;
+    int vmiss = 0, bad_run = 0;
+    int late_run = 0;
+    int dg_post = 0;
+    int32_t fid = 1;
+    for (int r = 0; r < IMG_H; r++) g_row_fid[r] = -100;
+    g_view_bob = g_bob;
+    int tip_s = -17523, bp_s = -9500, synch_s = 8031;
+    int v_odd = 0;
+    int have_pair = 0;
+    uint16_t th_pair = 0;
+    int th_s = 0, th_d = 0, th_init = 0;
+    int chan_seen = g_chan_idx;
+    int64_t t_start = now_us64(), t_last_push = t_start, t_stat = t_start;
+    long rendered_win = 0, frames_win = 0;
+    int64_t stall_us = 0, stall_us_win = 0;
+
+    memset(dc->fb, 0, (size_t)FB_W * FB_H * 4);
+    g_t_hud_us = 0;
+    fast_push(dc);
+
+    while (!g_quit) {
+        int64_t now = now_us64();
+        if (max_sec > 0 && now - t_start >= (int64_t)max_sec * 1000000) break;
+        if (now - t_stat >= 1000000) {
+            g_lps_disp = (int)(rendered_win * 1000000 / (now - t_stat));
+            g_fps_disp = (float)(frames_win * 1000000 / (now - t_stat));
+            g_rx_pct = (int)(100 - stall_us_win * 100 / (now - t_stat));
+            if (g_fast_dbg) {
+                static long p_late, p_meas, p_gap;
+                static int64_t p_pmax;
+                printf("FSEC st=%d vl=%d rend=%ld meas=%ld late=%ld gap=%ld pushes=%ld lag_sub=%lld pushmax=%lld\n",
+                       (int)state, vlocked, rendered_win, st.measured - p_meas, st.lost_late - p_late, st.gap - p_gap, frames_win,
+                       (long long)(tk.a_cmax - (P >> 16) / DECIM_SAMPLES), (long long)g_push_max_us);
+                (void)p_pmax;
+                p_late = st.lost_late; p_meas = st.measured; p_gap = st.gap;
+                fflush(stdout);
+            }
+            rendered_win = frames_win = 0;
+            stall_us_win = 0;
+            t_stat = now;
+        }
+        if (g_chan_idx != chan_seen) {
+            chan_seen = g_chan_idx;
+            memset(g_img, 0, sizeof(g_img));
+            memset(dc->fb, 0, (size_t)FB_W * FB_H * 4);
+            vlocked = 0;
+            g_vsync_locked = 0;
+            state = S_RING;
+        }
+        if (state != S_RUN || !vlocked) {
+            if (now - t_last_push >= 40000) {
+                fast_push(dc);
+                frames_win++;
+                t_last_push = now_us64();
+            }
+        }
+
+        trk_poll(&tk);
+        {
+            int64_t dt_it = now - t_prev_it;
+            t_prev_it = now;
+            if (now - tk.t_last_start > 5000) { stall_us += dt_it; stall_us_win += dt_it; }
+        }
+        if (tk.jumps != jumps_seen) {
+            jumps_seen = tk.jumps;
+            if (state == S_RUN) { st.resyncs++; if (vlocked) st.resync_vl++; }
+            if (state != S_RING) state = S_ACQ;
+            vlocked = 0;
+            g_vsync_locked = 0;
+            acq_last = -1;
+        }
+        if (now - tk.t_last_start > 50000) {
+            st.stalls++;
+            if (state != S_RING) { st.resyncs++; if (vlocked) st.resync_vl++; }
+            state = S_RING;
+            vlocked = 0;
+            g_vsync_locked = 0;
+            trk_reset(&tk);
+            continue;
+        }
+        if (state == S_RING) {
+            if (tk.a_cmax < 0) continue;
+            state = S_ACQ;
+        }
+        if (state == S_ACQ) {
+            if (tk.a_cmax < 0 || tk.a_cmax == acq_last) continue;
+            acq_last = tk.a_cmax;
+            int tip = 0;
+            int64_t e = fast_acquire_h(&tk, cbuf, afm, &tip);
+            if (e < 0) { st.hacq_fail++; continue; }
+            st.hacq_ok++;
+            P = e << 16;
+            L = L_NOM_Q16;
+            Lc = 0;
+            tip_s = tip;
+            bad_run = 0;
+            state = S_RUN;
+            continue;
+        }
+
+        for (;;) {
+            int64_t sp = P >> 16;
+            int64_t ws = sp - (FW_PRE + 1);
+            if ((ws + FW_IN - 1) / DECIM_SAMPLES > tk.a_cmax) break;
+
+            enum { A_SKIP, A_MEAS, A_VCHK, A_PAIR, A_RENDER } act = A_SKIP;
+            int fl = 0, row = -1;
+            if (vlocked) {
+                int64_t d = (Lc - Lc3 + 2) % FRAME_LINES;
+                if (d < 0) d += FRAME_LINES;
+                fl = (int)d + 1;
+                // Push one line after the V checks (313, 3) so the ~2 ms push never makes them late.
+                if ((fl == 314 || fl == 4) && Lc != Lc_pushed) {
+                    Lc_pushed = Lc;
+                    fast_fill_field(dc, fl == 314 ? 0 : 1, fid);
+                    fid++;
+                    fast_push(dc);
+                    frames_win++;
+                    t_last_push = now_us64();
+                    trk_poll(&tk);
+                    have_pair = 0;
+                    th_init = 0;
+                    if (fl == 4) v_odd = -v_odd;           // 625 lines/frame: the V-switch of odd lines flips every frame
+                }
+                if (fl & 1) {
+                    if (fl >= 25 && fl <= 311) { act = A_RENDER; row = fl - 25; }
+                    else if (fl >= 339 && fl <= 625) { act = A_RENDER; row = fl - 338; }
+                    else if (fl == 3 || fl == 313) act = A_VCHK;
+                    else if (fl == 23 || fl == 337) act = A_PAIR;
+                } else if (fl == 24 || fl == 336) {
+                    act = A_PAIR;
+                }
+            } else {
+                act = (((Lc + Lc / 312) & 1) == 0) ? A_MEAS : A_SKIP;
+            }
+
+            // Slot a is rewritten when subframe a+3 starts: skip windows that would be overwritten mid-copy.
+            if ((act == A_RENDER || act == A_MEAS) && tk.have_ref &&
+                now_us64() + DOOMED_US > tk.t_ref + (ws / DECIM_SAMPLES + 3) * 1000) {
+                st.doomed++;
+                act = A_SKIP;
+                if (++late_run > 300) { late_run = 0; st.late_reacq++; state = S_ACQ; vlocked = 0; g_vsync_locked = 0; break; }
+            }
+            if (act != A_SKIP) {
+                int prof = ((st.measured & 7) == 0);
+                int64_t t0 = prof ? now_us64() : 0;
+                int r0, r1;
+                const int16_t *iq = trk_copy(&tk, ws, FW_IN, cbuf, &r0, &r1);
+                if (!iq) {
+                    if (ws / DECIM_SAMPLES < tk.a_cmax - 1) {
+                        st.lost_late++;
+                        // 300 late lines in a row (~40 ms): stuck behind the DMA, re-acquire.
+                        if (++late_run > 300) { late_run = 0; st.late_reacq++; state = S_ACQ; vlocked = 0; g_vsync_locked = 0; break; }
+                    } else { st.gap++; dg_post = 1; }
+                    goto next_line;
+                }
+                late_run = 0;
+                int64_t t1 = prof ? now_us64() : 0;
+                int32_t asum = 0;
+                const int step = 8 * (tk.bps / 2);
+                int na = 0;
+                for (int k = 0; k < FW_IN * (tk.bps / 2); k += step, na++)
+                    asum += abs(iq[k]) + abs(iq[k + 1]);
+                if (tk.bps == 4) fi_fm_1x(iq, lfm, FW_N);
+                else fi_fm_2x(iq, lfm, FW_N);
+                int64_t t2 = prof ? now_us64() : 0;
+                trk_poll(&tk);
+                if (!trk_intact(&tk, r0) || !trk_intact(&tk, r1)) {
+                    st.stale++;
+                    goto next_line;
+                }
+                st.measured++;
+                int is_clipped = (int64_t)asum * 10000 > (int64_t)clip_sum_thr * 12732 * na;
+                if ((int64_t)asum * 10000 < (int64_t)20 * 12732 * na) { st.noise++; goto next_line; }
+                {
+                    int amean = asum / (na ? na : 1);
+                    g_last_rms = (float)(amean * 10000 / 12732);
+                }
+
+                fi_meas_t m;
+                int ok = fi_measure(lfm + FW_PRE, &m);
+                int okl = ok && m.edge >= -10 && m.edge <= 10;
+                int eoff = 0;
+                // After a DMA pause the line timing can come back shifted: search +-16 samples before calling it bad.
+                if (!okl && vlocked && (act == A_RENDER || act == A_PAIR)) {
+                    for (int o = -16; o <= 16; o += 32) {
+                        fi_meas_t m2;
+                        if (fi_measure(lfm + FW_PRE + o, &m2) && m2.edge >= -10 && m2.edge <= 10) {
+                            m = m2;
+                            eoff = o;
+                            okl = 1;
+                            st.dg_wide++;
+                            break;
+                        }
+                    }
+                }
+                int64_t t3 = prof ? now_us64() : 0;
+                // Line 313 starts with a 2.35 us equalizing pulse that fi_measure sometimes accepts as a normal sync.
+                if (act != A_VCHK && okl) {
+                    // PLL: phase gain 1/8, frequency gain 1/512 (Q16). Snap the phase after a pause or a wide-search hit.
+                    int64_t err = ((sp + eoff + m.edge) << 16) - P;
+                    if (dg_post || eoff) {
+                        P += err;
+                        st.dg_snap++;
+                    } else {
+                        P += err >> 3;
+                        L += err >> 9;
+                    }
+                    if (L > L_NOM_Q16 + (L_NOM_Q16 >> 8)) L = L_NOM_Q16 + (L_NOM_Q16 >> 8);
+                    if (L < L_NOM_Q16 - (L_NOM_Q16 >> 8)) L = L_NOM_Q16 - (L_NOM_Q16 >> 8);
+                    tip_s += (m.sync - tip_s) >> 4;
+                    bp_s += (m.bp - bp_s) >> 4;
+                    synch_s += (m.sync_h - synch_s) >> 4;
+                    bad_run = 0;
+                    dg_post = 0;
+                    if (act == A_MEAS || eoff) goto next_line;
+                } else {
+                    // V-blank line: classify by half-lines (A = first half at sync level, B = second half).
+                    const int16_t *f0 = lfm + FW_PRE;
+                    int32_t sa = 0, sb = 0;
+                    for (int k = 150; k < 400; k++) sa += f0[k];
+                    for (int k = 650; k < 890; k++) sb += f0[k];
+                    int mid = (tip_s + bp_s) >> 1;
+                    int A = (sa / 250) < mid, B = (sb / 240) < mid;
+                    if (A && !B) {                              // frame line 3
+                        if (!vlocked) { Lc3 = Lc; vlocked = 1; st.vlocks++; vmiss = 0; }
+                        else if (fl == 3) { st.vchecks_ok++; vmiss = 0; }
+                    } else if (!A && B) {                       // frame line 313
+                        if (!vlocked) { Lc3 = Lc - 310; vlocked = 1; st.vlocks++; vmiss = 0; }
+                        else if (fl == 313) { st.vchecks_ok++; vmiss = 0; }
+                    }
+                    if (act == A_RENDER || act == A_PAIR) {
+                        st.bad++;
+                        if (!is_clipped && ++bad_run > 40) { st.dg_reacq++; state = S_ACQ; vlocked = 0; g_vsync_locked = 0; break; }
+                    }
+                    if (act == A_VCHK && !((fl == 3 && A && !B) || (fl == 313 && !A && B))) {
+                        st.vchecks_bad++;
+                        if (++vmiss >= 4) { vlocked = 0; g_vsync_locked = 0; }
+                    }
+                    if (!vlocked && ++bad_run > 60) { state = S_ACQ; break; }
+                    goto next_line;
+                }
+                g_vsync_locked = vlocked;
+
+                int64_t sr = (P + 0x8000) >> 16;
+                int er = (int)(sr - sp);
+                if (er < -12) er = -12;
+                if (er > 12) er = 12;
+                sr = sp + er;
+                uint16_t brel = fi_atan2(m.bur_s, m.bur_c);
+                uint16_t babs = (uint16_t)(brel - sc_phase_bam(sp + m.edge));
+
+                if (act == A_PAIR) {
+                    if (fl == 23 || fl == 336) { th_pair = babs; have_pair = 1; }
+                    else if (have_pair) {
+                        int dphi = wrap16((int)babs - (int)th_pair);
+                        // dphi in (-125,-55) deg -> v(earlier) = +1; (55,125) -> -1
+                        int ve = 0;
+                        if (dphi < -10012 && dphi > -22756) ve = 1;
+                        else if (dphi > 10012 && dphi < 22756) ve = -1;
+                        if (ve) {
+                            v_odd = (fl == 24) ? ve : -ve;
+                            st.vpair_ok++;
+                        } else {
+                            st.vpair_bad++;
+                        }
+                    }
+                    goto next_line;
+                }
+
+                {
+                    fi_line_t lp;
+                    lp.black = m.bp;
+                    lp.gain_q16 = fi_gain_q16(synch_s > 2000 ? synch_s : 2000);
+                    lp.clipped = is_clipped;
+                    lp.v_sign = 0;
+                    lp.rot_c = 16384;
+                    lp.rot_s = 0;
+                    int colour = g_color_mode && !is_clipped && v_odd != 0;
+                    if (colour) {
+                        // burst phase tracker: predict th_s + th_d, correct by 1/4, drift by 1/32
+                        int b = (int)babs;
+                        if (!th_init) { th_s = b; th_d = 0; th_init = 1; }
+                        else {
+                            int pred = th_s + th_d;
+                            int e2 = wrap16(b - pred);
+                            th_s = (uint16_t)(pred + (e2 >> 2));
+                            th_d += e2 >> 5;
+                        }
+                        uint16_t brel_s = (uint16_t)(th_s + sc_phase_bam(sr));
+                        lp.v_sign = v_odd;
+                        // rotation = -135 deg * v - burst angle
+                        uint16_t rot = (uint16_t)(-BAM_135 * v_odd - (int)brel_s);
+                        fi_sincos_q14(rot, &lp.rot_c, &lp.rot_s);
+                        st.colour_lines++;
+                    }
+                    if (is_clipped) st.clipped++;
+                    uint32_t *dst = g_img[row];
+                    if (is_clipped && g_color_mode && g_row_valid[row]) {
+                        fi_render(lfm + FW_PRE + er, lumrow, &lp);
+                        merge_luma_keep_chroma(dst, lumrow);
+                    } else {
+                        fi_render(lfm + FW_PRE + er, dst, &lp);
+                    }
+                    g_row_valid[row] = 1;
+                    g_row_fid[row] = fid;
+                    int64_t t4 = prof ? now_us64() : 0;
+                    fast_blit_row(dc, row);
+                    st.rendered++;
+                    rendered_win++;
+                    if (prof) {
+                        int64_t t5 = now_us64();
+                        st.us_copy += t1 - t0;
+                        st.us_fm += t2 - t1;
+                        st.us_meas += t3 - t2;
+                        st.us_render += t4 - t3;
+                        st.us_blit += t5 - t4;
+                        st.prof_n++;
+                    }
+                }
+            }
+        next_line:
+            P += L;
+            Lc++;
+            trk_poll(&tk);
+        }
+    }
+
+    int64_t run_us = now_us64() - t_start;
+    if (dump_ppm) {
+        for (int r = 0; r < IMG_H; r++)
+            for (int x = 0; x < IMG_W; x++)
+                g_img[r][x] = dc->fb[(g_fy0[r] + g_fyn[r] / 2) * FB_W + VIEW_X0 + 2 * x];
+        save_preview_ppm(dump_ppm);
+    }
+    double rs = run_us * 1e-6;
+    printf("FAST run=%.1fs rendered=%ld (%.0f lines/s = %.1f full frames/s) measured=%ld lost_late=%ld stale=%ld "
+           "bad=%ld noise=%ld clipped=%ld colour=%ld\n",
+           rs, st.rendered, st.rendered / rs, st.rendered / rs / IMG_H, st.measured, st.lost_late, st.stale,
+           st.bad, st.noise, st.clipped, st.colour_lines);
+    printf("FAST lock: vlocks=%ld vcheck ok/bad=%ld/%ld hacq ok/fail=%ld/%ld resyncs=%ld stalls(50ms)=%ld "
+           "stall=%.1f%% vpair ok/bad=%ld/%ld pushes=%d (%.1f/s) slot_starts=%lld line_period=%.4f samples\n",
+           st.vlocks, st.vchecks_ok, st.vchecks_bad, st.hacq_ok, st.hacq_fail, st.resyncs, st.stalls,
+           100.0 * stall_us / run_us, st.vpair_ok, st.vpair_bad, g_fast_pushes, g_fast_pushes / rs,
+           (long long)tk.starts, L / 65536.0);
+    printf("FAST view: %s, missed rows filled: avg=%ld prev-field=%ld none=%ld | skipped before overwrite=%ld\n", g_bob ? "smooth(bob)" : "sharp(weave)", g_fill_avg, g_fill_prev, g_fill_none, st.doomed);
+    printf("FAST relock: phase snaps=%ld wide-search finds=%ld bad-run re-acquires=%ld late-run re-acquires=%ld\n", st.dg_snap, st.dg_wide, st.dg_reacq, st.late_reacq);
+    printf("FAST trk: slot starts=%ld ambiguous=%ld partial=%ld grid_jumps=%ld offgrid=%ld | lines in DMA holes=%ld | push max=%lld us slow(>2ms)=%ld hud max=%lld us\n",
+           tk.starts, tk.ambiguous, tk.partial, tk.jumps, tk.offgrid, st.gap, (long long)g_push_max_us, g_push_slow, (long long)g_hud_max_us);
+    if (st.prof_n)
+        printf("FAST per line (us, sampled 1/8): copy=%.1f fm=%.1f measure=%.1f render=%.1f blit=%.1f | "
+               "push: sync=%.2f push=%.2f ms\n",
+               (double)st.us_copy / st.prof_n, (double)st.us_fm / st.prof_n, (double)st.us_meas / st.prof_n,
+               (double)st.us_render / st.prof_n, (double)st.us_blit / st.prof_n,
+               g_sync_ms_sum / (g_blit_n ? g_blit_n : 1), g_push_ms_sum / (g_blit_n ? g_blit_n : 1));
+    free(cbuf);
+    free(afm);
+}
+
+static void blit_neon_direct(disp_ctx_t *dc, const uint32_t *src, int r0, int r1) {
+    int y0 = g_fy0[r0], y1 = g_fy0[r1] + g_fyn[r1];
+    for (int y = y0; y < y1; y++) {
+        uint32_t *d = dc->fb + y * FB_W + VIEW_X0;
+        for (int sx = 0; sx < IMG_W; sx += 8) {
+            uint32x4_t p0 = vld1q_u32(src + sx), p1 = vld1q_u32(src + sx + 4);
+            uint32x4x2_t z0 = vzipq_u32(p0, p0), z1 = vzipq_u32(p1, p1);
+            vst1q_u32(d + 2 * sx, z0.val[0]);
+            vst1q_u32(d + 2 * sx + 4, z0.val[1]);
+            vst1q_u32(d + 2 * sx + 8, z1.val[0]);
+            vst1q_u32(d + 2 * sx + 12, z1.val[1]);
+        }
+    }
+}
+
+static void bench_888(disp_ctx_t *dc);
+static void bench_pldw(disp_ctx_t *dc);
+static void run_blitbench(disp_ctx_t *dc) {
+    fast_disp_init();
+    const int N = 2000;
+    double t0, t1;
+    for (int r = 0; r < IMG_H; r++) for (int x = 0; x < IMG_W; x++) g_img[r][x] = 0xFF000000u | (uint32_t)(r * 7 + x);
+    t0 = thread_ms();
+    for (int i = 0; i < N; i++) { int r = (i * 37) % (IMG_H - 1); fast_blit_src(dc, g_img[r], r, r); }
+    t1 = thread_ms();
+    printf("BLIT memcpy 1 row (~2.8 LCD rows): %.1f us\n", (t1 - t0) * 1000.0 / N);
+    t0 = thread_ms();
+    for (int i = 0; i < N; i++) { int r = (i * 37) % (IMG_H - 1); fast_blit_src(dc, g_img[r], r, r + 1); }
+    t1 = thread_ms();
+    printf("BLIT memcpy bob (~5.6 LCD rows): %.1f us\n", (t1 - t0) * 1000.0 / N);
+    t0 = thread_ms();
+    for (int i = 0; i < N; i++) { int r = (i * 37) % (IMG_H - 1); blit_neon_direct(dc, g_img[r], r, r); }
+    t1 = thread_ms();
+    printf("BLIT neon direct 1 row: %.1f us\n", (t1 - t0) * 1000.0 / N);
+    t0 = thread_ms();
+    for (int i = 0; i < N; i++) { int r = (i * 37) % (IMG_H - 1); blit_neon_direct(dc, g_img[r], r, r + 1); }
+    t1 = thread_ms();
+    printf("BLIT neon direct bob: %.1f us\n", (t1 - t0) * 1000.0 / N);
+    t0 = thread_ms();
+    for (int i = 0; i < N; i++) { int r = i % (IMG_H - 1); fast_blit_src(dc, g_img[r], r, r + 1); }
+    t1 = thread_ms();
+    printf("BLIT memcpy bob sequential rows: %.1f us\n", (t1 - t0) * 1000.0 / N);
+    bench_888(dc);
+    bench_pldw(dc);
+    t0 = thread_ms();
+    for (int i = 0; i < N; i++) { int r = (i * 37) % (IMG_H - 1); fast_blit_src(dc, g_img[r], r, r); }
+    t1 = thread_ms();
+    double rd = 0;
+    t0 = thread_ms();
+    for (int i = 0; i < 20; i++) { volatile uint32_t s = 0; for (int y = 0; y < FB_H; y += 1) s += dc->fb[y * FB_W + (i * 64) % FB_W]; rd += s; }
+    t1 = thread_ms();
+    printf("FB read 1 word/row x810: %.1f us per pass\n", (t1 - t0) * 1000.0 / 20);
+    t0 = thread_ms();
+    for (int i = 0; i < 20; i++) memset(dc->fb, i, (size_t)FB_W * FB_H * 4);
+    t1 = thread_ms();
+    printf("FB memset full 4.67 MB: %.2f ms (%.0f MB/s)\n", (t1 - t0) / 20, 4.6656 * 1000.0 / ((t1 - t0) / 20));
+    t0 = thread_ms();
+    for (int i = 0; i < 20; i++) dc->mem_sync(dc->mem_handle, 1);
+    t1 = thread_ms();
+    printf("mem_sync after nothing written: %.3f ms\n", (t1 - t0) / 20);
+    t0 = thread_ms();
+    for (int i = 0; i < 20; i++) { fast_blit_src(dc, g_img[5], 5, 5); dc->mem_sync(dc->mem_handle, 1); }
+    t1 = thread_ms();
+    printf("mem_sync after one row: %.3f ms\n", (t1 - t0) / 20);
+    memset(dc->fb, 0, (size_t)FB_W * FB_H * 4);
+    dc->mem_sync(dc->mem_handle, 1);
+    dc->disp_push(dc->disp_handle, dc->plane_id, dc->fb_desc);
+    (void)rd;
+}
+
+static void bench_888(disp_ctx_t *dc) {
+    const int N = 2000;
+    uint8_t *fb8 = (uint8_t *)dc->fb;
+    static uint8_t exp3[VIEW_W * 3] __attribute__((aligned(16)));
+    double t0 = thread_ms();
+    for (int i = 0; i < N; i++) {
+        int r = i % (IMG_H - 1);
+        const uint32_t *src = g_img[r];
+        for (int sx = 0; sx < IMG_W; sx += 8) {
+            uint8x8x4_t p = vld4_u8((const uint8_t *)(src + sx));
+            uint8x8x2_t b = vzip_u8(p.val[0], p.val[0]), g = vzip_u8(p.val[1], p.val[1]), rr = vzip_u8(p.val[2], p.val[2]);
+            uint8x8x3_t o0 = { { b.val[0], g.val[0], rr.val[0] } }, o1 = { { b.val[1], g.val[1], rr.val[1] } };
+            vst3_u8(exp3 + sx * 6, o0);
+            vst3_u8(exp3 + sx * 6 + 24, o1);
+        }
+        int y0 = g_fy0[r], y1 = g_fy0[r + 1] + g_fyn[r + 1];
+        for (int y = y0; y < y1; y++) memcpy(fb8 + (size_t)y * FB_W * 3 + VIEW_X0 * 3, exp3, VIEW_W * 3);
+    }
+    double t1 = thread_ms();
+    printf("BLIT888 bob sequential: %.1f us\n", (t1 - t0) * 1000.0 / N);
+}
+
+static void bench_pldw(disp_ctx_t *dc) {
+    const int N = 2000;
+    static const int pfs[] = { 0, 128, 256, 512, 1024, 2048 };
+    for (unsigned k = 0; k < sizeof(pfs) / sizeof(pfs[0]); k++) {
+        double t0 = thread_ms();
+        for (int i = 0; i < N; i++) {
+            int r = i % (IMG_H - 1);
+            const uint32_t *src = g_img[r];
+            for (int sx = 0; sx < IMG_W; sx += 4) {
+                uint32x4_t p = vld1q_u32(src + sx);
+                uint32x4x2_t z = vzipq_u32(p, p);
+                vst1q_u32(g_rowexp + sx * 2, z.val[0]);
+                vst1q_u32(g_rowexp + sx * 2 + 4, z.val[1]);
+            }
+            int y0 = g_fy0[r], y1 = g_fy0[r + 1] + g_fyn[r + 1];
+            for (int y = y0; y < y1; y++) row_store_pf(dc->fb + y * FB_W + VIEW_X0, g_rowexp, VIEW_W, pfs[k]);
+        }
+        double t1 = thread_ms();
+        printf("BLIT pldw+%d bob sequential: %.1f us\n", pfs[k], (t1 - t0) * 1000.0 / N);
+    }
+}
