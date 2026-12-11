@@ -9,3 +9,11 @@ __pycache__/
 
 # third-party WTFOS source tree (not ours to vendor)
 wtfos-main/
+
+# local hardware research / probe artifacts
+devpull/
+fusion_local/
+hal_local/
+plane_probe
+plane_probe.c
+DeepSeek-Logo.*

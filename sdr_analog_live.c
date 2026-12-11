@@ -16,6 +16,8 @@
 #include <sched.h>
 #include <time.h>
 #include <sys/mman.h>
+#include <sys/ioctl.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <linux/input.h>
 #include <arm_neon.h>
@@ -98,6 +100,10 @@ static volatile sig_atomic_t g_quit = 0;
 static volatile int g_chan_idx = 7;
 static volatile int g_color_mode = 1;
 static int g_bob = 1;
+static int g_yuv_out = 0;        // -yuv: write NV12 to the display plane
+static int g_no_sync = 0;        // -nosync: skip the (always failing) ion cache ioctl
+static int g_nv21 = 0;           // -nv21: write V,U instead of U,V
+static uint8_t *g_yplane = NULL;  // non-NULL in YUV mode; HUD writes luma here
 static volatile int g_retune_now = 1;
 static volatile float g_last_rms = 0.0f;
 static volatile int g_vsync_locked = 0;
@@ -606,6 +612,18 @@ static int glyph_idx(char c) {
     return 0;
 }
 
+static inline uint8_t luma8(uint32_t c) {
+    int r = (c >> 16) & 255, g = (c >> 8) & 255, b = c & 255;
+    return (uint8_t)(((66 * r + 129 * g + 25 * b + 128) >> 8) + 16);
+}
+
+// HUD is drawn in the side panels. In NV12 mode only the Y plane exists for us,
+// so colours become grey levels; the UV plane stays neutral outside the video.
+static inline void fb_put(uint32_t *fb, size_t i, uint32_t col) {
+    if (g_yplane) g_yplane[i] = luma8(col);
+    else fb[i] = col;
+}
+
 static void draw_text(uint32_t *fb, int x, int y, const char *s, int scale, uint32_t col) {
     for (; *s; s++, x += 6 * scale) {
         int gi = glyph_idx(*s);
@@ -620,7 +638,7 @@ static void draw_text(uint32_t *fb, int x, int y, const char *s, int scale, uint
                         for (int sx = 0; sx < scale; sx++) {
                             int px = x + cx * scale + sx;
                             if (px >= 0 && px < FB_W) {
-                                fb[py * FB_W + px] = col;
+                                fb_put(fb, (size_t)py * FB_W + px, col);
                             }
                         }
                     }
@@ -633,9 +651,9 @@ static void draw_text(uint32_t *fb, int x, int y, const char *s, int scale, uint
 static void fill_rect(uint32_t *fb, int x0, int y0, int w, int h, uint32_t col) {
     for (int y = y0; y < y0 + h && y < FB_H; y++) {
         if (y < 0) continue;
-        uint32_t *row = fb + y * FB_W + x0;
+        size_t base = (size_t)y * FB_W + x0;
         for (int x = 0; x < w && (x0 + x) < FB_W; x++) {
-            row[x] = col;
+            fb_put(fb, base + x, col);
         }
     }
 }
@@ -659,9 +677,24 @@ static void save_preview_ppm(const char *path) {
         const uint32_t *src = g_img[ry];
         for (int x = 0; x < IMG_W; x++) {
             uint32_t p = src[x];
-            line[x * 3 + 0] = (uint8_t)((p >> 16) & 0xFF);
-            line[x * 3 + 1] = (uint8_t)((p >> 8) & 0xFF);
-            line[x * 3 + 2] = (uint8_t)(p & 0xFF);
+            int R, G, B;
+            if (g_yuv_out) {
+                int Y = (int)(p & 0xFF);
+                int U = (int)((p >> 8) & 0xFF) - 128;
+                int V = (int)((p >> 16) & 0xFF) - 128;
+                int c = (Y - 16) * 298;
+                R = (c + 409 * V + 128) >> 8;
+                G = (c - 100 * U - 208 * V + 128) >> 8;
+                B = (c + 516 * U + 128) >> 8;
+            } else {
+                R = (p >> 16) & 0xFF; G = (p >> 8) & 0xFF; B = p & 0xFF;
+            }
+            if (R < 0) R = 0; if (R > 255) R = 255;
+            if (G < 0) G = 0; if (G > 255) G = 255;
+            if (B < 0) B = 0; if (B > 255) B = 255;
+            line[x * 3 + 0] = (uint8_t)R;
+            line[x * 3 + 1] = (uint8_t)G;
+            line[x * 3 + 2] = (uint8_t)B;
         }
         fwrite(line, 1, (size_t)IMG_W * 3, f);
     }
@@ -685,6 +718,8 @@ typedef struct {
     // push thread clean/hand off buffer A while the decoder fills buffer B.
     void *mem_handle_b;
     uint32_t *fb_b;
+    uint8_t *yuv;      // NV12 buffer (same ION block as fb) when g_yuv_out
+    uint8_t *yuv_b;
     uint8_t fb_desc_b[120];
     int async;
     pthread_t th_push;
@@ -707,6 +742,68 @@ static void fill_fb_desc(uint8_t *d, void *mem, uint32_t bytes) {
     *(uint32_t *)(d + 0x68) = 1;
 }
 
+// NV12 (DUSS_PIXFMT_YUV8_SP420_YUV = 2). Confirmed on hardware: the VOP plane
+// scans this buffer directly, full 1440x810, no hardware scaling from the frame
+// descriptor. Y plane then interleaved UV plane, both 1440-byte rows.
+static void fill_fb_desc_nv12(uint8_t *d, void *mem) {
+    memset(d, 0, 120);
+    *(void **)(d + 0x0c) = mem;
+    *(uint32_t *)(d + 0x10) = 2;
+    *(uint32_t *)(d + 0x20) = FB_W;
+    *(uint32_t *)(d + 0x24) = FB_H;
+    *(uint32_t *)(d + 0x28) = FB_W;                 // Y stride
+    *(uint32_t *)(d + 0x2c) = 0;                    // Y offset
+    *(uint32_t *)(d + 0x30) = FB_H;                 // Y height
+    *(uint32_t *)(d + 0x34) = FB_W * FB_H;          // Y bytes
+    *(uint32_t *)(d + 0x38) = FB_W;                 // UV stride
+    *(uint32_t *)(d + 0x3c) = FB_W * FB_H;          // UV offset
+    *(uint32_t *)(d + 0x40) = FB_H / 2;             // UV height
+    *(uint32_t *)(d + 0x44) = FB_W * FB_H / 2;      // UV bytes
+    *(uint32_t *)(d + 0x68) = 2;                    // plane_count
+}
+
+// Blank whatever format the plane is currently in. Never touch 4.67 MB when
+// the ION block only holds a 1.75 MB NV12 frame.
+static void buf_blank(void *base) {
+    if (!base) return;
+    if (g_yuv_out) {
+        memset(base, 16, (size_t)FB_W * FB_H);
+        memset((uint8_t *)base + (size_t)FB_W * FB_H, 128, (size_t)FB_W * FB_H / 2);
+    } else {
+        memset(base, 0, (size_t)FB_W * FB_H * 4);
+    }
+}
+
+static void fb_blank(disp_ctx_t *dc) {
+    if (g_yuv_out && dc->yuv) buf_blank(dc->yuv);
+    else if (dc->fb) buf_blank(dc->fb);
+}
+
+// Clear only the 1080-wide video window (signal loss / channel change).
+static void fb_clear_window(disp_ctx_t *dc) {
+    if (g_yuv_out && dc->yuv) {
+        for (int y = 0; y < FB_H; y++) {
+            memset(dc->yuv + (size_t)y * FB_W + VIEW_X0, 16, VIEW_W);
+            if ((y & 1) == 0)
+                memset(dc->yuv + (size_t)FB_W * FB_H + (size_t)(y >> 1) * FB_W + VIEW_X0,
+                       128, VIEW_W);
+        }
+    } else if (dc->fb) {
+        for (int y = 0; y < FB_H; y++)
+            memset(dc->fb + (size_t)y * FB_W + VIEW_X0, 0, VIEW_W * 4);
+    }
+}
+
+static void img_blank(void) {
+    if (g_yuv_out) {
+        // Neutral "black" in NV12: Y=16, U=V=128. Zero would decode as green.
+        for (int y = 0; y < IMG_H; y++)
+            for (int x = 0; x < IMG_W; x++) g_img[y][x] = 0xFF808010u;
+    } else {
+        memset(g_img, 0, sizeof(g_img));
+    }
+}
+
 static void *display_push_thread(void *arg) {
     disp_ctx_t *dc = (disp_ctx_t *)arg;
     for (;;) {
@@ -720,7 +817,7 @@ static void *display_push_thread(void *arg) {
         pthread_mutex_unlock(&dc->mu);
 
         int64_t a = now_us64();
-        dc->mem_sync(mem, 1);
+        if (!g_no_sync) dc->mem_sync(mem, 1);
         int64_t b = now_us64();
         dc->disp_push(dc->disp_handle, dc->plane_id, desc);
         int64_t c = now_us64();
@@ -729,6 +826,7 @@ static void *display_push_thread(void *arg) {
     }
     return NULL;
 }
+
 
 static uint32_t g_rowexp[VIEW_W] __attribute__((aligned(64)));
 static double g_prof_copy = 0.0, g_prof_fm = 0.0, g_prof_dsync = 0.0, g_prof_dlines = 0.0, g_prof_lp = 0.0;
@@ -748,8 +846,8 @@ static void hud_static(uint32_t *fb) {
     fill_rect(fb, 0, 0, VIEW_X0, FB_H, 0xFF0A0C10);
     fill_rect(fb, VIEW_X0 + VIEW_W, 0, FB_W - (VIEW_X0 + VIEW_W), FB_H, 0xFF0A0C10);
     for (int y = 0; y < FB_H; y++) {
-        fb[y * FB_W + VIEW_X0 - 1] = 0xFF303844;
-        fb[y * FB_W + VIEW_X0 + VIEW_W] = 0xFF303844;
+        fb_put(fb, (size_t)y * FB_W + VIEW_X0 - 1, 0xFF303844);
+        fb_put(fb, (size_t)y * FB_W + VIEW_X0 + VIEW_W, 0xFF303844);
     }
     draw_text(fb, 14, 28, "SDR ANALOG", 2, 0xFF38D4FF);
     draw_text(fb, 14, 52, "GV2 POC", 2, 0xFF8899AA);
@@ -824,7 +922,7 @@ static void blit_and_push(disp_ctx_t *dc, int draw_hud) {
 
     if (!draw_hud) {
         double ts0 = now_ms();
-        dc->mem_sync(dc->mem_handle, 1);
+        if (!g_no_sync) dc->mem_sync(dc->mem_handle, 1);
         double ts1 = now_ms();
         dc->disp_push(dc->disp_handle, dc->plane_id, dc->fb_desc);
         g_sync_ms_sum += ts1 - ts0;
@@ -832,7 +930,7 @@ static void blit_and_push(disp_ctx_t *dc, int draw_hud) {
         return;
     }
     draw_hud_side(fb);
-    dc->mem_sync(dc->mem_handle, 1);
+    if (!g_no_sync) dc->mem_sync(dc->mem_handle, 1);
     dc->disp_push(dc->disp_handle, dc->plane_id, dc->fb_desc);
 }
 
@@ -1437,6 +1535,9 @@ static void usage(const char *a0) {
         "  -p <file.ppm> save the last picture on exit\n"
         "  -bw           start in black and white\n"
         "  -sharp        weave both half-frames instead of bob\n"
+        "  -yuv          NV12 display plane (less blit bandwidth, -F implied)\n"
+        "  -nosync       skip duss_hal_mem_sync (it fails; test for stale frames)\n"
+        "  -nv21         swap U/V in the NV12 blit (test red/blue order)\n"
         "  -Fdbg         print statistics every second\n"
         "  -hb <path>    liveness beacon file (default /tmp/sdr_analog.hb)\n"
         "  -nohb         do not write the liveness beacon\n"
@@ -1526,6 +1627,14 @@ int main(int argc, char **argv) {
             g_fast_dbg = 1;
         } else if (strcmp(a, "-sharp") == 0) {
             g_bob = 0;
+        } else if (strcmp(a, "-yuv") == 0) {
+            g_yuv_out = 1;
+            g_fast = 1;
+            // Double-buffering is opt-in: it caused a ~5 Hz pulse on this panel.
+        } else if (strcmp(a, "-nosync") == 0) {
+            g_no_sync = 1;
+        } else if (strcmp(a, "-nv21") == 0) {
+            g_nv21 = 1;
         } else if (strcmp(a, "-o") == 0 && i + 1 < argc) {
             if (!arg_int(argv[++i], -5, 5, &v)) { fprintf(stderr, "-o: -5..5\n"); return 64; }
             g_freq_off = v;
@@ -1672,19 +1781,25 @@ int main(int argc, char **argv) {
         fprintf(stderr, "hal_acq_plane failed\n");
         return 3;
     }
-    if (hal_reg_cb(disp_handle, dc.plane_id, disp_pop_cb, NULL) != 0) {
+    if (!(g_yuv_out && g_fast) &&
+        hal_reg_cb(disp_handle, dc.plane_id, disp_pop_cb, NULL) != 0) {
         fprintf(stderr, "hal_reg_cb failed\n");
         return 3;
     }
     uint8_t blend_cfg[24];
     memset(blend_cfg, 0, sizeof(blend_cfg));
-    blend_cfg[9] = (uint8_t)dc.plane_id;
+    blend_cfg[0] = 1;                     // is_enable
+    blend_cfg[8] = 1;                     // blending_alg
+    blend_cfg[9] = (uint8_t)dc.plane_id;  // order
     *(uint32_t *)(blend_cfg + 16) = 0x23f;
     if (hal_blend(disp_handle, dc.plane_id, blend_cfg) != 0) {
         fprintf(stderr, "hal_blend failed\n");
         return 3;
     }
 
+    const int yuv_mode = g_yuv_out && g_fast;
+    // Allocate the full RGBA-sized ION block even for NV12: the display import
+    // was only proven with that size, and 4.66 MB is what the RGBA path used.
     const uint32_t fb_bytes = (uint32_t)FB_W * FB_H * 4;
     if (hal_mem_alloc(ion_dev, &dc.mem_handle, fb_bytes, 0x400, 0, 0x17) != 0) {
         fprintf(stderr, "hal_mem_alloc failed\n");
@@ -1698,10 +1813,22 @@ int main(int argc, char **argv) {
     }
     hal_mem_phys(dc.mem_handle, &fb_phys);
     dc.fb = (uint32_t *)fb_virt;
+    dc.yuv = NULL;
 
     // duss_frame_buffer layout (from dji-moonlight-shim); 0x4e2c = RGBA8888_GOGGLES_V2.
-    fill_fb_desc(dc.fb_desc, dc.mem_handle, fb_bytes);
+    if (yuv_mode) {
+        // Black pillarbox (limited-range Y=16) and neutral chroma outside the
+        // 1080-wide video window; the decoder only writes decoded rows into it.
+        memset(fb_virt, 16, (size_t)FB_W * FB_H);
+        memset((uint8_t *)fb_virt + (size_t)FB_W * FB_H, 128, (size_t)FB_W * FB_H / 2);
+        dc.yuv = (uint8_t *)fb_virt;
+        g_yplane = dc.yuv;
+        fill_fb_desc_nv12(dc.fb_desc, dc.mem_handle);
+    } else {
+        fill_fb_desc(dc.fb_desc, dc.mem_handle, fb_bytes);
+    }
     dc.fb_b = NULL;
+    dc.yuv_b = NULL;
     dc.mem_handle_b = NULL;
     dc.async = 0;
     {
@@ -1710,11 +1837,19 @@ int main(int argc, char **argv) {
             hal_mem_alloc(ion_dev, &dc.mem_handle_b, fb_bytes, 0x400, 0, 0x17) == 0 &&
             hal_mem_map(dc.mem_handle_b, &fb2_virt) == 0 && fb2_virt) {
             dc.fb_b = (uint32_t *)fb2_virt;
-            fill_fb_desc(dc.fb_desc_b, dc.mem_handle_b, fb_bytes);
+            if (yuv_mode) {
+                memset(fb2_virt, 16, (size_t)FB_W * FB_H);
+                memset((uint8_t *)fb2_virt + (size_t)FB_W * FB_H, 128, (size_t)FB_W * FB_H / 2);
+                dc.yuv_b = (uint8_t *)fb2_virt;
+                fill_fb_desc_nv12(dc.fb_desc_b, dc.mem_handle_b);
+            } else {
+                fill_fb_desc(dc.fb_desc_b, dc.mem_handle_b, fb_bytes);
+            }
             dc.async = 1;
         } else {
             dc.mem_handle_b = NULL;
             dc.fb_b = NULL;
+            dc.yuv_b = NULL;
         }
     }
     printf("DISPLAY READY plane=%d fb=%p phys=0x%08x double=%d\n", dc.plane_id, fb_virt, fb_phys, dc.async);
@@ -1990,8 +2125,8 @@ int main(int argc, char **argv) {
     if (have_hb) pthread_join(th_hb, NULL);
     send_watch_exit();
 
-    memset(dc.fb, 0, (size_t)FB_W * FB_H * 4);
-    dc.mem_sync(dc.mem_handle, 1);
+    fb_blank(&dc);
+    if (!g_no_sync) dc.mem_sync(dc.mem_handle, 1);
     dc.disp_push(dc.disp_handle, dc.plane_id, dc.fb_desc);
 
     free(g_fm);

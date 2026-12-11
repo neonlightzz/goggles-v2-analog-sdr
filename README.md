@@ -23,7 +23,7 @@ It works: live colour video from an ordinary analog VTX, decoded entirely in sof
 You need:
 - DJI FPV Goggles V2 with root `adb` access, for example through the [fpv.wtf](https://fpv.wtf) tools. It was developed on firmware `gp150_01.00.0606`.
 - The Android NDK on your PC, to cross-compile for ARMv7.
-- A 5.8 GHz analog VTX sending **PAL** video on a Raceband channel (R1–R8).
+- A 5.8 GHz analog VTX sending **PAL or NTSC** video on a Raceband channel (R1–R8).
 
 **Build** (Windows PowerShell; on Linux/macOS use `linux-x86_64` or `darwin-x86_64` and drop `.cmd`):
 
@@ -72,7 +72,7 @@ The side panel shows live status:
    - The DMA follows a fixed 1 ms schedule, but pauses for ~3 ms every 15–25 ms and then restarts at slot 0.
    - So the program time-stamps every slot it sees on that schedule. That gives each sample an exact position in time, even across the pauses.
 
-**3. Lock onto video lines.** A PAL line lasts 64 µs (983.04 samples here). A fixed-point phase-locked loop predicts where each line starts.
+**3. Lock onto video lines.** A PAL line lasts 64 µs (983.04 samples here); NTSC is 63.5 µs (976.6 samples). A fixed-point phase-locked loop predicts where each line starts.
    - Only the ~1,000 samples of each wanted line are copied out of the ring. Reading this memory is slow (~150 MB/s), so copying less is the main speed-up.
 
 **4. Lock onto frames.** The vertical sync pulses identify frame lines 3 and 313, so every decoded line gets its exact place in the 625-line frame.
@@ -85,7 +85,8 @@ The side panel shows live status:
 **6. Draw.** Only every other frame line is decoded, which halves the work:
    - each half-frame fills alternate screen rows, and each decoded line also covers the row below it, so motion looks smooth;
    - rows that could not be decoded are filled from their neighbours;
-   - the screen is updated during the vertical blanking gap, when no picture lines arrive.
+   - the screen is updated during the vertical blanking gap, when no picture lines arrive;
+   - with `-yuv` the framebuffer is NV12 and the display plane scans it directly; the 540-wide source is expanded to 1080 and the decoded rows to 810 in the blit, with no RGBA conversion.
 
 **The budget.** Measured on a real NTSC R8 signal (15.36 MSPS, integer decoder, colour on):
 
@@ -95,13 +96,13 @@ The side panel shows live status:
 | FM demodulation | ~27 µs |
 | Sync measure / PLL | ~2 µs |
 | Decode + NTSC colour | ~26 µs |
-| Writing to the screen | ~26 µs |
+| Writing to the screen (NV12) | ~17 µs |
 
-That is ~140 µs per decoded line against 63.5 µs of video per line, so only about half of each field can be decoded. The current build reaches **~2,900-2,950 lines/s (13.4 full frames/s)** with **~58.5 screen updates/s**, **98 %** of measured lines decoding, and every screen row refreshed within ~0.6 s (34 fields).
+That is ~135 µs per decoded line against 63.5 µs of video per line, so only about half of each field can be decoded. The current build reaches **~2,900-2,950 lines/s (13.4 full frames/s)** with **~58.5 screen updates/s**, **98 %** of measured lines decoding, and every screen row refreshed within ~0.6 s (34 fields).
 
 For comparison, the existing NTSC fast decoder (the first commit in this PR) measured **1,011 lines/s (4.2 fps, 54.9 % of lines decoding, colour off)** on the same signal, so this pass is ~3x that. The 922 lines/s figure sometimes quoted was PAL geometry running on the NTSC signal; it is a geometry mismatch, not a decoder baseline.
 
-The display handoff (`mem_sync` + `disp_push`) costs ~2 ms and happens in the V-sync, so the first ~20 active lines of each NTSC field are overwritten before they can be copied. Rather than leave a permanently stale top band, the NTSC window now starts at line 42 and the remaining 220 rows are stretched to the panel (an ~8 % vertical crop). PAL still uses all 288 rows. This is the single biggest visual trade-off; `-budget` can cap the per-field work to spread refreshes more evenly at a lower frame rate.
+The display handoff (`disp_push`) costs ~0.6 ms; `mem_sync` fails on this firmware and is skipped. It happens in the V-sync, so the first ~20 active lines of each NTSC field are overwritten before they can be copied. Rather than leave a permanently stale top band, the NTSC window now starts at line 42 and the remaining 220 rows are stretched to the panel (an ~8 % vertical crop). PAL still uses all 288 rows. This is the single biggest visual trade-off; `-budget` can cap the per-field work to spread refreshes more evenly at a lower frame rate.
 
 The screen writes use a write-prefetch trick: the framebuffer only accepts ~334 MB/s of writes.
 
@@ -117,10 +118,13 @@ The screen writes use a write-prefetch trick: the framebuffer only accepts ~334 
 | `-t <sec>` | Stop after this many seconds |
 | `-p <file.ppm>` | Save the last picture when it exits |
 | `-ntsc` | Decode an NTSC (525/59.94) signal instead of PAL |
+| `-yuv` | Write NV12 straight to the display plane (no RGBA conversion; lowest CPU cost) |
+| `-nosync` | Skip `duss_hal_mem_sync` (it fails on this firmware; saves ~1.7 ms/push) |
+| `-nv21` | Swap U/V in the NV12 blit (use if red/blue look reversed) |
 | `-bw` | Start in black and white |
 | `-sharp` | Weave both half-frames: a bit more detail, but jagged edges on motion |
 | `-budget <n>` | Max lines decoded per field (0 = attempt every line) |
-| `-async` | Double-buffered display push (experimental; slower on the single-core SoC) |
+| `-async` | Double-buffered display push (experimental; caused visible pulsing on this panel) |
 | `-Fdbg` | Print statistics every second |
 | `-blitbench` | Measure screen write speed and exit |
 | `-copbench` | Measure radio-ring copy speed and exit |
@@ -129,7 +133,7 @@ The screen writes use a write-prefetch trick: the framebuffer only accepts ~334 
 For a real NTSC transmitter on R8, the recommended command is:
 
 ```sh
-./run_analog.sh -F -W -ntsc -sharp -c 8
+./run_analog.sh -F -yuv -nosync -W -ntsc -c 8
 ```
 
 `run_analog.sh` with no arguments starts the PAL defaults (`-F -W`).
@@ -161,8 +165,8 @@ Please keep these if you change the code:
 ## Known limitations and ideas
 
 - **Missed lines.** About 40% of each half-frame's lines are still missed (CPU time and radio pauses), which can show as thin bands during fast motion.
-  - The biggest win would be a cheaper screen path. The display only accepts its own 32-bit RGBA format (16-bit modes are rejected) and has no hardware scaling.
-- **PAL and Raceband only.** NTSC and the other bands (A/B/E/F/L) are open.
+  - The biggest win would be a cheaper screen path. `-yuv` writes NV12 straight to the display plane, so the RGBA conversion and full-width 32-bit blit are gone; the plane still has fixed 1440x810 geometry and does not scale smaller buffers.
+- **Raceband only.** Other bands (A/B/E/F/L) are open.
 - **Weak signals.** Weak-signal behaviour could be better.
 - **Single core.** The radio's DSPs are locked by TrustZone, and Linux sees only one CPU core, so all the work runs on that core.
 
