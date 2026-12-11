@@ -28,6 +28,7 @@ typedef struct {
     int16_t rot_c, rot_s;
     int v_sign;
     int clipped;
+    int yuv_out;      // pack [Y,U,V,0] instead of BGRA (NV12 display path)
 } fi_line_t;
 
 static const int16_t fi_sinq_tab[257] = {
@@ -333,13 +334,20 @@ static __attribute__((unused)) void fi_render(const int16_t *fm, uint32_t *bgra,
     if (g8 > 32767) g8 = 32767;
     const int16_t G = (int16_t)g8;
     const uint8x8_t a8 = vdup_n_u8(255);
+    const uint8x8_t c128 = vdup_n_u8(128);
 
     if (p->v_sign == 0) {
         for (int g = 0; g < FI_NG; g++) {
             int16x8_t yg = fi_gather(ybase, g);
             int16x8_t yq = vqrdmulhq_n_s16(vqsubq_s16(yg, vblack), G);
             uint8x8_t y8 = vqrshrun_n_s16(yq, 4);
-            uint8x8x4_t px = { { y8, y8, y8, a8 } };
+            uint8x8x4_t px;
+            if (p->yuv_out) {
+                px.val[0] = y8; px.val[1] = c128; px.val[2] = c128;
+            } else {
+                px.val[0] = y8; px.val[1] = y8; px.val[2] = y8;
+            }
+            px.val[3] = a8;
             if (g < FI_NG - 1) {
                 vst4_u8((uint8_t *)(bgra + 8 * g), px);
             } else {
@@ -419,13 +427,22 @@ static __attribute__((unused)) void fi_render(const int16_t *fm, uint32_t *bgra,
     for (int g = 0; g < FI_NG; g++) {
         int16x8_t Y = vld1q_s16(fi_yq4 + 8 * g);
         int16x8_t U = vld1q_s16(fi_ub + 8 * g), V = vld1q_s16(fi_vb + 8 * g);
-        int16x8_t R = vqaddq_s16(Y, vqaddq_s16(V, vqrdmulhq_n_s16(V, 4588)));
-        int16x8_t Gc = vqaddq_s16(Y, vqaddq_s16(vqrdmulhq_n_s16(U, -12943), vqrdmulhq_n_s16(V, -19038)));
-        int16x8_t Bc = vqaddq_s16(Y, vqaddq_s16(vqaddq_s16(U, U), vqrdmulhq_n_s16(U, 1049)));
         uint8x8x4_t px;
-        px.val[0] = vqrshrun_n_s16(Bc, 4);
-        px.val[1] = vqrshrun_n_s16(Gc, 4);
-        px.val[2] = vqrshrun_n_s16(R, 4);
+        if (p->yuv_out) {
+            // fi_render keeps U/V signed around 0 for its RGB formula; NV12
+            // stores them offset by 128. Add 128<<4 before the Q4 -> u8 shift.
+            const int16x8_t c128q4 = vdupq_n_s16(128 << 4);
+            px.val[0] = vqrshrun_n_s16(Y, 4);
+            px.val[1] = vqrshrun_n_s16(vqaddq_s16(U, c128q4), 4);
+            px.val[2] = vqrshrun_n_s16(vqaddq_s16(V, c128q4), 4);
+        } else {
+            int16x8_t R = vqaddq_s16(Y, vqaddq_s16(V, vqrdmulhq_n_s16(V, 4588)));
+            int16x8_t Gc = vqaddq_s16(Y, vqaddq_s16(vqrdmulhq_n_s16(U, -12943), vqrdmulhq_n_s16(V, -19038)));
+            int16x8_t Bc = vqaddq_s16(Y, vqaddq_s16(vqaddq_s16(U, U), vqrdmulhq_n_s16(U, 1049)));
+            px.val[0] = vqrshrun_n_s16(Bc, 4);
+            px.val[1] = vqrshrun_n_s16(Gc, 4);
+            px.val[2] = vqrshrun_n_s16(R, 4);
+        }
         px.val[3] = a8;
         if (g < FI_NG - 1) {
             vst4_u8((uint8_t *)(bgra + 8 * g), px);

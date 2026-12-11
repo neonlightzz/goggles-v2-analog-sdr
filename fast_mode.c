@@ -232,7 +232,55 @@ static inline void row_store_pf(uint32_t *d, const uint32_t *s, int nw, int pf_b
 }
 
 // r1 = r0 + 1 in bob view: a field line covers its own row and the one below.
-static void fast_blit_src(disp_ctx_t *dc, const uint32_t *src, int r0, int r1) {
+static uint8_t g_yrow[VIEW_W] __attribute__((aligned(16)));
+static uint8_t g_uvrow[VIEW_W] __attribute__((aligned(16)));
+
+// fi_render in yuv_out mode packs [Y,U,V,0] per pixel. Expand each source pixel
+// twice horizontally and split it into the NV12 Y and interleaved UV planes.
+static void build_nv12_rows(const uint32_t *src) {
+    const uint8_t *s = (const uint8_t *)src;
+    int i = 0;
+    for (; i + 8 <= IMG_W; i += 8) {
+        uint8x8x4_t c = vld4_u8(s + i * 4);
+        uint8x8x2_t yy = vzip_u8(c.val[0], c.val[0]);
+        vst1q_u8(g_yrow + i * 2, vcombine_u8(yy.val[0], yy.val[1]));
+        uint8x8x2_t uv;
+        if (g_nv21) { uv.val[0] = c.val[2]; uv.val[1] = c.val[1]; }
+        else        { uv.val[0] = c.val[1]; uv.val[1] = c.val[2]; }
+        vst2_u8(g_uvrow + i * 2, uv);
+    }
+    for (; i < IMG_W; i++) {
+        g_yrow[2 * i] = g_yrow[2 * i + 1] = s[4 * i];
+        if (g_nv21) {
+            g_uvrow[2 * i] = s[4 * i + 2];
+            g_uvrow[2 * i + 1] = s[4 * i + 1];
+        } else {
+            g_uvrow[2 * i] = s[4 * i + 1];
+            g_uvrow[2 * i + 1] = s[4 * i + 2];
+        }
+    }
+}
+
+static void fast_blit_src_nv12(disp_ctx_t *dc, const uint32_t *src, int r0, int r1) {
+    if (r1 >= g_img_h) r1 = g_img_h - 1;
+    build_nv12_rows(src);
+    int y0 = g_fy0[r0], y1 = g_fy0[r1] + g_fyn[r1];
+    uint8_t *yp = dc->yuv + (size_t)y0 * FB_W + VIEW_X0;
+    // UV row for the first even panel row at or below y0. Using y0>>1 is off by
+    // one when y0 is odd, which shifted chroma up against luma.
+    uint8_t *uvp = dc->yuv + (size_t)FB_W * FB_H +
+                   (size_t)((y0 + 1) >> 1) * FB_W + VIEW_X0;
+    for (int y = y0; y < y1; y++) {
+        memcpy(yp, g_yrow, VIEW_W);
+        yp += FB_W;
+        if ((y & 1) == 0) {
+            memcpy(uvp, g_uvrow, VIEW_W);
+            uvp += FB_W;
+        }
+    }
+}
+
+static void fast_blit_src_rgba(disp_ctx_t *dc, const uint32_t *src, int r0, int r1) {
     if (r1 >= g_img_h) r1 = g_img_h - 1;
     for (int sx = 0; sx < IMG_W; sx += 4) {
         uint32x4_t p = vld1q_u32(src + sx);
@@ -243,6 +291,11 @@ static void fast_blit_src(disp_ctx_t *dc, const uint32_t *src, int r0, int r1) {
     int y0 = g_fy0[r0], y1 = g_fy0[r1] + g_fyn[r1];
     for (int y = y0; y < y1; y++)
         row_store_pf(dc->fb + y * FB_W + VIEW_X0, g_rowexp, VIEW_W, 128);
+}
+
+static void fast_blit_src(disp_ctx_t *dc, const uint32_t *src, int r0, int r1) {
+    if (g_yuv_out) fast_blit_src_nv12(dc, src, r0, r1);
+    else fast_blit_src_rgba(dc, src, r0, r1);
 }
 
 static int g_view_bob = 1;
@@ -329,16 +382,20 @@ static void fast_push(disp_ctx_t *dc) {
             pthread_cond_signal(&dc->cv_work);
             void *tm = dc->mem_handle; dc->mem_handle = dc->mem_handle_b; dc->mem_handle_b = tm;
             uint32_t *tf = dc->fb; dc->fb = dc->fb_b; dc->fb_b = tf;
+            if (g_yuv_out) {
+                uint8_t *ty = dc->yuv; dc->yuv = dc->yuv_b; dc->yuv_b = ty;
+            }
             uint8_t td[120];
             memcpy(td, dc->fb_desc, 120);
             memcpy(dc->fb_desc, dc->fb_desc_b, 120);
             memcpy(dc->fb_desc_b, td, 120);
+            g_yplane = g_yuv_out ? dc->yuv : NULL;
         } else {
             g_push_skipped++;
         }
         pthread_mutex_unlock(&dc->mu);
     } else {
-        dc->mem_sync(dc->mem_handle, 1);
+        if (!g_no_sync) dc->mem_sync(dc->mem_handle, 1);
         int64_t t1 = now_us64();
         dc->disp_push(dc->disp_handle, dc->plane_id, dc->fb_desc);
         int64_t t2 = now_us64();
@@ -368,6 +425,13 @@ static void merge_luma_keep_chroma(uint32_t *dst, const uint32_t *lum) {
         o.val[3] = vdup_n_u8(255);
         vst4_u8((uint8_t *)(dst + x), o);
     }
+}
+
+// Same operation in the packed [Y,U,V,0] representation: take Y from the new
+// luma render, keep U/V from the previous good colour line.
+static void merge_luma_keep_chroma_nv12(uint32_t *dst, const uint32_t *lum) {
+    for (int x = 0; x < IMG_W; x++)
+        dst[x] = (lum[x] & 0xFFu) | (dst[x] & 0xFFFF00u);
 }
 
 typedef struct {
@@ -602,7 +666,7 @@ static void run_fast(disp_ctx_t *dc, const uint8_t *ring, const volatile uint32_
     for (int r = 0; r < IMG_H; r++) g_row_fid[r] = -100;
     g_view_bob = g_bob;
     int tip_s = -17523, bp_s = -9500, synch_s = 8031;
-    int v_odd = g_ntsc ? 1 : 0;   // NTSC has no PAL V-switch: the colour axes are fixed
+    int v_odd = g_ntsc ? -1 : 0;  // NTSC has no PAL V-switch: colour axes fixed
     int have_pair = 0;
     uint16_t th_pair = 0;
     int th_s = 0, th_d = 0, th_init = 0;
@@ -611,11 +675,15 @@ static void run_fast(disp_ctx_t *dc, const uint8_t *ring, const volatile uint32_
     long rendered_win = 0, frames_win = 0;
     int64_t stall_us = 0, stall_us_win = 0;
 
-    memset(dc->fb, 0, (size_t)FB_W * FB_H * 4);
+    img_blank();
+    fb_blank(dc);
+    g_yplane = g_yuv_out ? dc->yuv : NULL;
     hud_static(dc->fb);
     if (dc->fb_b) {
-        memset(dc->fb_b, 0, (size_t)FB_W * FB_H * 4);
+        buf_blank(dc->fb_b);
+        if (g_yuv_out) g_yplane = dc->yuv_b;
         hud_static(dc->fb_b);
+        if (g_yuv_out) g_yplane = dc->yuv;
     }
     g_t_hud_us = 0;
     fast_push(dc);
@@ -643,9 +711,8 @@ static void run_fast(disp_ctx_t *dc, const uint8_t *ring, const volatile uint32_
         }
         if (g_chan_idx != chan_seen) {
             chan_seen = g_chan_idx;
-            memset(g_img, 0, sizeof(g_img));
-            for (int y = 0; y < FB_H; y++)
-                memset(dc->fb + (size_t)y * FB_W + VIEW_X0, 0, VIEW_W * 4);
+            img_blank();
+            fb_clear_window(dc);
             vlocked = 0;
             g_vsync_locked = 0;
             state = S_RING;
@@ -1013,6 +1080,7 @@ static void run_fast(disp_ctx_t *dc, const uint8_t *ring, const volatile uint32_
                     lp.black = m.bp;
                     lp.gain_q16 = fi_gain_q16(synch_s > 2000 ? synch_s : 2000);
                     lp.clipped = is_clipped;
+                    lp.yuv_out = g_yuv_out;
                     lp.v_sign = 0;
                     lp.rot_c = 16384;
                     lp.rot_s = 0;
@@ -1045,7 +1113,8 @@ static void run_fast(disp_ctx_t *dc, const uint8_t *ring, const volatile uint32_
                     uint32_t *dst = g_img[row];
                     if (is_clipped && g_color_mode && g_row_valid[row]) {
                         fi_render(lfm + FW_PRE + er, lumrow, &lp);
-                        merge_luma_keep_chroma(dst, lumrow);
+                        if (g_yuv_out) merge_luma_keep_chroma_nv12(dst, lumrow);
+                        else merge_luma_keep_chroma(dst, lumrow);
                     } else {
                         fi_render(lfm + FW_PRE + er, dst, &lp);
                     }
@@ -1075,9 +1144,11 @@ static void run_fast(disp_ctx_t *dc, const uint8_t *ring, const volatile uint32_
 
     int64_t run_us = now_us64() - t_start;
     if (dump_ppm) {
-        for (int r = 0; r < img_h; r++)
-            for (int x = 0; x < IMG_W; x++)
-                g_img[r][x] = dc->fb[(g_fy0[r] + g_fyn[r] / 2) * FB_W + VIEW_X0 + 2 * x];
+        if (!g_yuv_out) {
+            for (int r = 0; r < img_h; r++)
+                for (int x = 0; x < IMG_W; x++)
+                    g_img[r][x] = dc->fb[(g_fy0[r] + g_fyn[r] / 2) * FB_W + VIEW_X0 + 2 * x];
+        }
         save_preview_ppm(dump_ppm);
     }
     double rs = run_us * 1e-6;

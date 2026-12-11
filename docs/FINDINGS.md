@@ -239,3 +239,39 @@ Negative results worth recording:
   replace `duss_hal_mem_sync`.
 - A per-field rotating budget (`-budget`) spreads refreshes but lowers the frame
   rate; the default now attempts every line.
+
+## 12. Raw NV12 display plane (2026-12-11)
+
+The DMI decoder's output plane is internal to the coprocessor, so it cannot be
+injected from the application processor; writing the DMI/fusion nodes while it
+is active can reset the SoC. The display plane the app already owns is a better
+lever: on this V2, the plane returned by
+`duss_hal_display_aquire_plane(disp, 6, &id)` scans **NV12** directly, not only
+RGBA.
+
+Verified with a standalone probe and then in the live app:
+
+- `plane_id` is in/out: set it to 1 before the acquire call.
+- Allocate 1440x810x4 with ION (flags `0x17`) and map it. Y is at offset 0,
+  UV at `1440*810`, U then V. Descriptor: stride 1440, bytes 2332800,
+  `plane_count=1`, `pixel_format=2`.
+- Blending must be enabled (`is_enable=1`, `alg=1`, `order=plane_id`,
+  `voffset=575`), otherwise the plane stays invisible.
+- The plane has fixed 1440x810 geometry. A 540x240 descriptor does **not**
+  scale: it wraps and reads past the buffer. Always send a full-size,
+  pillarboxed frame.
+- `mem_sync` fails (`ion_custom_sync -1`) and is skipped; `disp_push` costs
+  ~0.5-0.6 ms.
+- Single-buffered scanout is the stable choice here; double buffering produced
+  a ~5 Hz pulse on this panel.
+- NTSC colour needs the **V axis inverted** (`v_sign = -1`). With `+1`, skin
+  renders green and the whole hue set is rotated; PAL keeps its per-line
+  V-switch.
+- Raw YUV works. The earlier "mangled bars" were wrong test UV values, not the
+  plane.
+
+This removes the CPU RGBA conversion and full-width 32-bit blit: the decoder
+packs NV12 and the plane scans it natively, which is the path to a native 60 Hz
+analog feed. The `-dmitest`/`-fusiontest` probes were removed because mmap on
+those character devices treats the offset as a physical address; offset 0 is
+kernel memory and reboots the goggles.
