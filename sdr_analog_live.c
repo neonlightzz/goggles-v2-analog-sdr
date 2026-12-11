@@ -19,6 +19,7 @@
 #include <sys/wait.h>
 #include <linux/input.h>
 #include <arm_neon.h>
+#include <sys/system_properties.h>
 
 // The I/Q ring starts at 0xFAD76780; mmap needs the page that contains it.
 #define RING_MAP_PHYS    0xFAD76000ULL
@@ -112,7 +113,16 @@ static int g_skip_clipped = 0;
 static int g_bw10 = 1;
 static int g_watch = 0;
 static int g_blitbench = 0;
+static int g_copbench = 0;       // -copbench: measure ring-copy variants and exit
+static int g_async_disp = 0;     // -async: double-buffered display push (experimental)
+static int g_budget = 0;          // -budget: max decoded lines per field (0 = auto)
 static int g_fast_dbg = 0;
+static double g_force_L = 0.0;   // -forceL: pin the line period (samples), 0 = track
+static int g_prefetch = 1;       // -nopf: disable the next-line ring prefetch
+static const char *g_dump_acq = NULL;   // -dumpacq: append raw demodulated slots here
+static int g_dump_acq_cnt = 0, g_dump_acq_max = 4;
+static const char *g_dump_lines = NULL; // -dumplines: append processed lines for offline analysis
+static int g_dump_lines_cnt = 0, g_dump_lines_max = 200;
 static int g_fast = 0;
 static size_t g_sub = SUB_SIZE_10;
 static int g_freq_off = 0;
@@ -122,12 +132,54 @@ static double g_disp_period_ms = 40.0;
 static uint32_t g_img[IMG_H][IMG_W];
 static uint8_t  g_row_valid[IMG_H];
 static uint8_t  g_row_dirty[IMG_H];
+static int      g_img_h = IMG_H;   // rows actually decoded: 288 for PAL, 240 for NTSC
+static int      g_ntsc = 0;        // 0 = PAL (default), 1 = NTSC
 static volatile int g_full_redraw = 1;
 
 static void handle_sig(int sig) {
     (void)sig;
     g_quit = 1;
 }
+
+// ---------------------------------------------------------------------------
+// Restore-on-exit. Every way out of this program (error return, Back key, -t,
+// SIGINT/SIGTERM) must leave the goggles usable: watch mode exited and the DJI
+// interface property back at 1. atexit() covers all of main()'s returns,
+// including the early failure paths that used to leave the radio in watch mode.
+// ---------------------------------------------------------------------------
+static volatile int g_radio_on = 0;     // 1 once a receive command was sent
+static int g_restore_done = 0;
+static int g_no_restore = 0;
+static const char *g_hb_path = "/tmp/sdr_analog.hb";
+static int g_hb_on = 1;
+
+static int prop_is(const char *name, const char *want) {
+    char cur[PROP_VALUE_MAX] = { 0 };
+    return __system_property_get(name, cur) > 0 && strcmp(cur, want) == 0;
+}
+
+// Set a system property and verify it stuck. __system_property_set() is a stub
+// on newer bionic, so fall back to setprop(1) (we run as root) and re-read.
+static int prop_force(const char *name, const char *val) {
+    if (prop_is(name, val)) return 1;
+    __system_property_set(name, val);
+    for (int i = 0; i < 3; i++) {
+        if (prop_is(name, val)) return 1;
+        pid_t pid = fork();
+        if (pid == 0) {
+            int dn = open("/dev/null", O_WRONLY);
+            if (dn >= 0) { dup2(dn, 1); dup2(dn, 2); close(dn); }
+            execl("/system/bin/setprop", "setprop", name, val, (char *)NULL);
+            _exit(127);
+        } else if (pid > 0) {
+            int st = 0;
+            waitpid(pid, &st, 0);
+        }
+        usleep(200000);
+    }
+    return prop_is(name, val);
+}
+
 
 static double now_ms(void) {
     struct timespec ts;
@@ -148,7 +200,12 @@ static void pin_cpu(int cpu) {
     sched_setaffinity(0, sizeof(set), &set);
 }
 
-static inline void vldm_copy(uint8_t *dst, const uint8_t *src, size_t nbytes) {
+// The ring lives in uncached device memory. A load/store pair per 64 B serialises
+// every read behind the previous store, which measured ~57 us for one 4 KB line.
+// Issue 256 B of loads (four 64 B VLDM) before storing them: the Cortex-A7 can
+// have several device reads in flight, so the bus latency overlaps instead of
+// adding up. The tail keeps the simple form for short/unaligned copies.
+static inline void vldm_copy1(uint8_t *dst, const uint8_t *src, size_t nbytes) {
     size_t chunks = nbytes / 64;
     __asm__ volatile (
         "1:\n"
@@ -160,6 +217,43 @@ static inline void vldm_copy(uint8_t *dst, const uint8_t *src, size_t nbytes) {
         :
         : "d0", "d1", "d2", "d3", "d4", "d5", "d6", "d7", "memory", "cc"
     );
+}
+
+static inline void vldm_copy4(uint8_t *dst, const uint8_t *src, size_t nbytes) {
+    size_t chunks = nbytes / 64;
+    while (chunks >= 4) {
+        __asm__ volatile (
+            "vldm %0!, {d0-d7}\n\t"
+            "vldm %0!, {d8-d15}\n\t"
+            "vldm %0!, {d16-d23}\n\t"
+            "vldm %0!, {d24-d31}\n\t"
+            "vstm %1!, {d0-d7}\n\t"
+            "vstm %1!, {d8-d15}\n\t"
+            "vstm %1!, {d16-d23}\n\t"
+            "vstm %1!, {d24-d31}\n\t"
+            : "+r"(src), "+r"(dst)
+            :
+            : "d0", "d1", "d2", "d3", "d4", "d5", "d6", "d7",
+              "d8", "d9", "d10", "d11", "d12", "d13", "d14", "d15",
+              "d16", "d17", "d18", "d19", "d20", "d21", "d22", "d23",
+              "d24", "d25", "d26", "d27", "d28", "d29", "d30", "d31",
+              "memory"
+        );
+        chunks -= 4;
+    }
+    while (chunks--) {
+        __asm__ volatile (
+            "vldm %0!, {d0-d7}\n\t"
+            "vstm %1!, {d0-d7}\n\t"
+            : "+r"(src), "+r"(dst)
+            :
+            : "d0", "d1", "d2", "d3", "d4", "d5", "d6", "d7", "memory"
+        );
+    }
+}
+
+static inline void vldm_copy(uint8_t *dst, const uint8_t *src, size_t nbytes) {
+    vldm_copy1(dst, src, nbytes);
 }
 
 static void send_mb_cmd(const char *cmd, const char *payload) {
@@ -192,6 +286,7 @@ static void send_rf_scan_cmd(uint16_t freq_idx) {
         // 0x09/0x41 Watch Mode: freq (tag 1), bw (tag 4, ignored: always 30.72 MSPS), watch_mode (tag 0x0A).
         snprintf(payload, sizeof(payload), "01%02x%02x0400000a0100", lo, hi);
         send_mb_cmd("0x41", payload);
+        g_radio_on = 1;
         return;
     }
     int pos = snprintf(payload, sizeof(payload), "10%02x", g_bw10 ? 1 : 0);
@@ -199,11 +294,24 @@ static void send_rf_scan_cmd(uint16_t freq_idx) {
         pos += snprintf(payload + pos, sizeof(payload) - (size_t)pos, "%02x%02x", lo, hi);
     }
     send_mb_cmd("0x66", payload);
+    g_radio_on = 1;
 }
 
 static void send_watch_exit(void) {
-    if (g_watch) send_mb_cmd("0x41", "0a0000");
+    if (g_watch && g_radio_on) send_mb_cmd("0x41", "0a0000");
+    g_radio_on = 0;
 }
+
+static void restore_all(void) {
+    if (g_restore_done) return;
+    g_restore_done = 1;
+    if (g_no_restore) return;
+    send_watch_exit();
+    int ok = prop_force("dji.glasses_wm150_service", "1");
+    fprintf(stderr, "RESTORE watch=off dji_service=%s\n", ok ? "1" : "FAILED");
+    fflush(stderr);
+}
+
 
 // One 0x09/0x66 scan keeps the ring cycling for ~2 s. Resend when no fresh subframe was seen for 60 ms.
 static void *rf_tuner_thread(void *arg) {
@@ -308,6 +416,25 @@ static void *input_thread(void *arg) {
         }
     }
     close(fd);
+    return NULL;
+}
+
+// Liveness beacon for the launcher's watchdog: one unix timestamp write per
+// second (~11 B/s to tmpfs, no flash). If this stops, the launcher kills us and
+// restores the goggles instead of leaving a frozen screen and no DJI interface.
+static void *hb_thread(void *arg) {
+    (void)arg;
+    while (!g_quit) {
+        char buf[24];
+        int n = snprintf(buf, sizeof(buf), "%ld\n", (long)time(NULL));
+        int fd = open(g_hb_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fd >= 0) {
+            ssize_t w = write(fd, buf, (size_t)n);
+            (void)w;
+            close(fd);
+        }
+        for (int i = 0; i < 10 && !g_quit; i++) usleep(100000);
+    }
     return NULL;
 }
 
@@ -525,9 +652,9 @@ static int find_nearest_valid_row(int sy) {
 static void save_preview_ppm(const char *path) {
     FILE *f = fopen(path, "wb");
     if (!f) return;
-    fprintf(f, "P6\n%d %d\n255\n", IMG_W, IMG_H);
+    fprintf(f, "P6\n%d %d\n255\n", IMG_W, g_img_h);
     uint8_t line[IMG_W * 3];
-    for (int y = 0; y < IMG_H; y++) {
+    for (int y = 0; y < g_img_h; y++) {
         int ry = find_nearest_valid_row(y);
         const uint32_t *src = g_img[ry];
         for (int x = 0; x < IMG_W; x++) {
@@ -541,6 +668,9 @@ static void save_preview_ppm(const char *path) {
     fclose(f);
 }
 
+static int64_t now_us64(void);
+static double g_blit_ms_sum = 0.0, g_sync_ms_sum = 0.0, g_push_ms_sum = 0.0;
+
 typedef struct {
     void *disp_handle;
     void *mem_handle;
@@ -549,66 +679,120 @@ typedef struct {
     uint8_t fb_desc[120];
     fn_hal_mem_sync_t mem_sync;
     fn_hal_disp_push_t disp_push;
+    // Optional second framebuffer + async push thread. With one buffer the
+    // ~2 ms mem_sync+push blocks decoding exactly at the start of the active
+    // window, losing the top rows of every field. Alternating buffers lets the
+    // push thread clean/hand off buffer A while the decoder fills buffer B.
+    void *mem_handle_b;
+    uint32_t *fb_b;
+    uint8_t fb_desc_b[120];
+    int async;
+    pthread_t th_push;
+    pthread_mutex_t mu;
+    pthread_cond_t cv_work;
+    int pending, quit;
+    void *p_mem;
+    uint8_t p_desc_copy[120];
 } disp_ctx_t;
 
+static void fill_fb_desc(uint8_t *d, void *mem, uint32_t bytes) {
+    memset(d, 0, 120);
+    *(void **)(d + 0x0c) = mem;
+    *(uint32_t *)(d + 0x10) = 0x4e2c;   // RGBA8888_GOGGLES_V2
+    *(uint32_t *)(d + 0x20) = FB_W;
+    *(uint32_t *)(d + 0x24) = FB_H;
+    *(uint32_t *)(d + 0x28) = FB_W * 4;
+    *(uint32_t *)(d + 0x30) = FB_H;
+    *(uint32_t *)(d + 0x34) = bytes;
+    *(uint32_t *)(d + 0x68) = 1;
+}
+
+static void *display_push_thread(void *arg) {
+    disp_ctx_t *dc = (disp_ctx_t *)arg;
+    for (;;) {
+        pthread_mutex_lock(&dc->mu);
+        while (!dc->quit && !dc->pending) pthread_cond_wait(&dc->cv_work, &dc->mu);
+        if (dc->quit && !dc->pending) { pthread_mutex_unlock(&dc->mu); break; }
+        void *mem = dc->p_mem;
+        uint8_t desc[120];
+        memcpy(desc, dc->p_desc_copy, 120);
+        dc->pending = 0;
+        pthread_mutex_unlock(&dc->mu);
+
+        int64_t a = now_us64();
+        dc->mem_sync(mem, 1);
+        int64_t b = now_us64();
+        dc->disp_push(dc->disp_handle, dc->plane_id, desc);
+        int64_t c = now_us64();
+        g_sync_ms_sum += (b - a) * 1e-3;
+        g_push_ms_sum += (c - b) * 1e-3;
+    }
+    return NULL;
+}
+
 static uint32_t g_rowexp[VIEW_W] __attribute__((aligned(64)));
-static double g_blit_ms_sum = 0.0, g_sync_ms_sum = 0.0, g_push_ms_sum = 0.0;
 static double g_prof_copy = 0.0, g_prof_fm = 0.0, g_prof_dsync = 0.0, g_prof_dlines = 0.0, g_prof_lp = 0.0;
 static long g_prof_nlines = 0;
 static int g_blit_n = 0;
 
-static void draw_hud_side(uint32_t *fb) {
-    int ch_idx = g_chan_idx;
-    int color_mode = g_color_mode;
-    int vsync_locked = g_vsync_locked;
-    float rms = g_last_rms;
-    float fps = g_fps_disp;
-    int lps = g_lps_disp;
+// A dynamic HUD line: clear only its own small box, then draw. The full panels
+// and the static labels are painted once per framebuffer (hud_static), so the
+// once-per-second update no longer costs a whole field.
+static void hud_line(uint32_t *fb, int x, int y, const char *s, uint32_t col) {
+    fill_rect(fb, x - 4, y - 2, 168, 18, 0xFF0A0C10);
+    draw_text(fb, x, y, s, 2, col);
+}
+
+static void hud_static(uint32_t *fb) {
+    int rx = VIEW_X0 + VIEW_W + 14;
     fill_rect(fb, 0, 0, VIEW_X0, FB_H, 0xFF0A0C10);
     fill_rect(fb, VIEW_X0 + VIEW_W, 0, FB_W - (VIEW_X0 + VIEW_W), FB_H, 0xFF0A0C10);
     for (int y = 0; y < FB_H; y++) {
         fb[y * FB_W + VIEW_X0 - 1] = 0xFF303844;
         fb[y * FB_W + VIEW_X0 + VIEW_W] = 0xFF303844;
     }
-
-    char buf[48];
     draw_text(fb, 14, 28, "SDR ANALOG", 2, 0xFF38D4FF);
     draw_text(fb, 14, 52, "GV2 POC", 2, 0xFF8899AA);
-
-    snprintf(buf, sizeof(buf), "%s %d", CHANNELS[ch_idx].name, CHANNELS[ch_idx].freq_mhz);
-    draw_text(fb, 14, 110, buf, 2, 0xFFFFFFFF);
-    draw_text(fb, 14, 134, "MHZ PAL", 2, 0xFF99AABB);
-
-    draw_text(fb, 14, 190, color_mode ? "MODE:COLOR" : "MODE:B/W", 2,
-              color_mode ? 0xFF55FF88 : 0xFFDDDDDD);
-
-    snprintf(buf, sizeof(buf), "FPS:%4.1f", fps);
-    draw_text(fb, 14, 230, buf, 2, 0xFFFFFF55);
-
-    snprintf(buf, sizeof(buf), "LIN:%4d", lps);
-    draw_text(fb, 14, 260, buf, 2, 0xFFCCCCCC);
-
-    snprintf(buf, sizeof(buf), "RMS:%4.0f", rms);
-    draw_text(fb, 14, 290, buf, 2, (rms > 25.0f) ? 0xFF55FF88 : 0xFFFF5555);
-
-    draw_text(fb, 14, 320, vsync_locked ? "VSYNC:LOCK" : "VSYNC:SRCH", 2,
-              vsync_locked ? 0xFF55FF88 : 0xFFFFAA33);
-
-    int rx_pct = g_rx_pct;
-    snprintf(buf, sizeof(buf), "RX:%3d", rx_pct);
-    draw_text(fb, 14, 350, buf, 2, (rx_pct >= 70) ? 0xFF55FF88 : 0xFFFFAA33);
-    snprintf(buf, sizeof(buf), "BW:%dM", g_bw10 ? 10 : 20);
-    draw_text(fb, 14, 380, buf, 2, 0xFF99AABB);
-
-    int rx = VIEW_X0 + VIEW_W + 14;
+    draw_text(fb, 14, 134, g_ntsc ? "MHZ NTSC" : "MHZ PAL", 2, 0xFF99AABB);
     draw_text(fb, rx, 28, "CONTROLS", 2, 0xFF38D4FF);
     draw_text(fb, rx, 76, "UP/DN: CH", 2, 0xFFDDDDDD);
     draw_text(fb, rx, 108, "OK: COLOR", 2, 0xFFDDDDDD);
     draw_text(fb, rx, 140, "BACK:EXIT", 2, 0xFFFF7766);
-
     draw_text(fb, rx, 730, "RAM ONLY", 2, 0xFF66CC88);
     draw_text(fb, rx, 756, "SAFE MODE", 2, 0xFF8899AA);
+}
 
+static void hud_dynamic(uint32_t *fb) {
+    int ch_idx = g_chan_idx;
+    int color_mode = g_color_mode;
+    int vsync_locked = g_vsync_locked;
+    float rms = g_last_rms;
+    float fps = g_fps_disp;
+    int lps = g_lps_disp;
+
+    char buf[48];
+    snprintf(buf, sizeof(buf), "%s %d", CHANNELS[ch_idx].name, CHANNELS[ch_idx].freq_mhz);
+    hud_line(fb, 14, 110, buf, 0xFFFFFFFF);
+    hud_line(fb, 14, 190, color_mode ? "MODE:COLOR" : "MODE:B/W",
+             color_mode ? 0xFF55FF88 : 0xFFDDDDDD);
+
+    snprintf(buf, sizeof(buf), "FPS:%4.1f", fps);
+    hud_line(fb, 14, 230, buf, 0xFFFFFF55);
+    snprintf(buf, sizeof(buf), "LIN:%4d", lps);
+    hud_line(fb, 14, 260, buf, 0xFFCCCCCC);
+    snprintf(buf, sizeof(buf), "RMS:%4.0f", rms);
+    hud_line(fb, 14, 290, buf, (rms > 25.0f) ? 0xFF55FF88 : 0xFFFF5555);
+    hud_line(fb, 14, 320, vsync_locked ? "VSYNC:LOCK" : "VSYNC:SRCH",
+             vsync_locked ? 0xFF55FF88 : 0xFFFFAA33);
+    snprintf(buf, sizeof(buf), "RX:%3d", g_rx_pct);
+    hud_line(fb, 14, 350, buf, (g_rx_pct >= 70) ? 0xFF55FF88 : 0xFFFFAA33);
+    snprintf(buf, sizeof(buf), "BW:%dM", g_bw10 ? 10 : 20);
+    hud_line(fb, 14, 380, buf, 0xFF99AABB);
+}
+
+static void draw_hud_side(uint32_t *fb) {
+    hud_static(fb);
+    hud_dynamic(fb);
 }
 
 static void blit_and_push(disp_ctx_t *dc, int draw_hud) {
@@ -1243,68 +1427,160 @@ static int run_bench(const char *path) {
     return 0;
 }
 
+static void usage(const char *a0) {
+    fprintf(stderr,
+        "usage: %s [options]\n"
+        "  -F            fast line-locked decoder (recommended)\n"
+        "  -W            passive watch mode (recommended)\n"
+        "  -c 1..8       start on channel R1..R8\n"
+        "  -t <sec>      stop after this many seconds (0 = until Back)\n"
+        "  -p <file.ppm> save the last picture on exit\n"
+        "  -bw           start in black and white\n"
+        "  -sharp        weave both half-frames instead of bob\n"
+        "  -Fdbg         print statistics every second\n"
+        "  -hb <path>    liveness beacon file (default /tmp/sdr_analog.hb)\n"
+        "  -nohb         do not write the liveness beacon\n"
+        "  -norestore    leave dji.glasses_wm150_service alone on exit\n"
+        "  -blitbench    measure screen write speed and exit\n"
+        "  -budget <n>   max decoded lines per field (0 = auto)\n"
+        "  -async        double-buffered display push (experimental)\n"
+        "  -w 20|10      capture bandwidth\n"
+        "  -o -5..5      frequency offset\n"
+        "  -lg / -nolg   accept / reject low-gain bursts (default: accept)\n"
+        "  -L <f> -b <n> -fps <n> -clip <rms> -noclip -r <ms>   tuning\n",
+        a0);
+}
+
+// Strict integer parse: reject "12abc", "", and out-of-range values instead of
+// silently turning them into 0 (atoi), which used to make "-t x" run forever.
+static int arg_int(const char *s, int lo, int hi, int *out) {
+    char *end = NULL;
+    errno = 0;
+    long v = strtol(s, &end, 10);
+    if (end == s || *end != '\0' || errno != 0 || v < lo || v > hi) return 0;
+    *out = (int)v;
+    return 1;
+}
+
+static int arg_dbl(const char *s, double lo, double hi, double *out) {
+    char *end = NULL;
+    double v = strtod(s, &end);
+    if (end == s || *end != '\0' || !(v >= lo && v <= hi)) return 0;
+    *out = v;
+    return 1;
+}
+
 int main(int argc, char **argv) {
     int max_sec = 0;
     const char *dump_ppm = NULL;
+    atexit(restore_all);
+
     for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "-t") == 0 && i + 1 < argc) {
-            max_sec = atoi(argv[++i]);
-        } else if (strcmp(argv[i], "-p") == 0 && i + 1 < argc) {
+        const char *a = argv[i];
+        int v = 0;
+        double d = 0.0;
+        if (a[0] != '-') {
+            fprintf(stderr, "%s: unexpected argument '%s' (see -h)\n", argv[0], a);
+            return 64;
+        }
+        if (strcmp(a, "-h") == 0 || strcmp(a, "--help") == 0) {
+            usage(argv[0]);
+            return 0;
+        } else if (strcmp(a, "-t") == 0 && i + 1 < argc) {
+            if (!arg_int(argv[++i], 0, 86400, &max_sec)) { fprintf(stderr, "-t: 0..86400 seconds\n"); return 64; }
+        } else if (strcmp(a, "-p") == 0 && i + 1 < argc) {
             dump_ppm = argv[++i];
-        } else if (strcmp(argv[i], "-bw") == 0) {
+        } else if (strcmp(a, "-bw") == 0) {
             g_color_mode = 0;
-        } else if (strcmp(argv[i], "-lg") == 0) {
+        } else if (strcmp(a, "-lg") == 0) {
             g_accept_low_gain = 1;
-        } else if (strcmp(argv[i], "-nolg") == 0) {
+        } else if (strcmp(a, "-nolg") == 0) {
             g_accept_low_gain = 0;
-        } else if (strcmp(argv[i], "-L") == 0 && i + 1 < argc) {
-            g_lag_max = atof(argv[++i]);
-        } else if (strcmp(argv[i], "-b") == 0 && i + 1 < argc) {
-            g_burst = atoi(argv[++i]);
-            if (g_burst < 1) g_burst = 1;
-            if (g_burst > BURST_MAX) g_burst = BURST_MAX;
-        } else if (strcmp(argv[i], "-bench") == 0 && i + 1 < argc) {
+        } else if (strcmp(a, "-L") == 0 && i + 1 < argc) {
+            if (!arg_dbl(argv[++i], 0.0, 1000.0, &d)) { fprintf(stderr, "-L: 0..1000\n"); return 64; }
+            g_lag_max = (float)d;
+        } else if (strcmp(a, "-b") == 0 && i + 1 < argc) {
+            if (!arg_int(argv[++i], 1, BURST_MAX, &v)) { fprintf(stderr, "-b: 1..%d\n", BURST_MAX); return 64; }
+            g_burst = v;
+        } else if (strcmp(a, "-bench") == 0 && i + 1 < argc) {
             init_pal_tables();
             return run_bench(argv[++i]);
-        } else if (strcmp(argv[i], "-w") == 0 && i + 1 < argc) {
-            g_bw10 = (atoi(argv[++i]) != 20);
-        } else if (strcmp(argv[i], "-W") == 0) {
+        } else if (strcmp(a, "-w") == 0 && i + 1 < argc) {
+            if (!arg_int(argv[++i], 10, 20, &v)) { fprintf(stderr, "-w: 10 or 20\n"); return 64; }
+            g_bw10 = (v != 20);
+        } else if (strcmp(a, "-W") == 0) {
             g_watch = 1;
-        } else if (strcmp(argv[i], "-F") == 0) {
+        } else if (strcmp(a, "-F") == 0) {
             g_fast = 1;
-        } else if (strcmp(argv[i], "-blitbench") == 0) {
+        } else if (strcmp(a, "-blitbench") == 0) {
             g_blitbench = 1;
             g_fast = 1;
-        } else if (strcmp(argv[i], "-Fdbg") == 0) {
+        } else if (strcmp(a, "-copbench") == 0) {
+            g_copbench = 1;
+        } else if (strcmp(a, "-async") == 0) {
+            g_async_disp = 1;
+        } else if (strcmp(a, "-budget") == 0 && i + 1 < argc) {
+            if (!arg_int(argv[++i], 0, 240, &v)) { fprintf(stderr, "-budget: 0..240 lines/field\n"); return 64; }
+            g_budget = v;
+        } else if (strcmp(a, "-Fdbg") == 0) {
             g_fast_dbg = 1;
-        } else if (strcmp(argv[i], "-sharp") == 0) {
+        } else if (strcmp(a, "-sharp") == 0) {
             g_bob = 0;
-        } else if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) {
-            g_freq_off = atoi(argv[++i]);
-            if (g_freq_off < -5 || g_freq_off > 5) g_freq_off = 0;
-        } else if (strcmp(argv[i], "-fps") == 0 && i + 1 < argc) {
-            int f = atoi(argv[++i]);
-            if (f >= 5 && f <= 60) g_disp_period_ms = 1000.0 / f;
-        } else if (strcmp(argv[i], "-clip") == 0 && i + 1 < argc) {
-            g_clip_rms = (float)atof(argv[++i]);
-        } else if (strcmp(argv[i], "-noclip") == 0) {
+        } else if (strcmp(a, "-o") == 0 && i + 1 < argc) {
+            if (!arg_int(argv[++i], -5, 5, &v)) { fprintf(stderr, "-o: -5..5\n"); return 64; }
+            g_freq_off = v;
+        } else if (strcmp(a, "-fps") == 0 && i + 1 < argc) {
+            if (!arg_int(argv[++i], 5, 60, &v)) { fprintf(stderr, "-fps: 5..60\n"); return 64; }
+            g_disp_period_ms = 1000.0 / v;
+        } else if (strcmp(a, "-clip") == 0 && i + 1 < argc) {
+            if (!arg_dbl(argv[++i], 100.0, 20000.0, &d)) { fprintf(stderr, "-clip: 100..20000\n"); return 64; }
+            g_clip_rms = (float)d;
+        } else if (strcmp(a, "-noclip") == 0) {
             g_skip_clipped = 1;
-        } else if (strcmp(argv[i], "-r") == 0 && i + 1 < argc) {
-            g_keepalive_ms = atoi(argv[++i]);
-        } else if (strcmp(argv[i], "-c") == 0 && i + 1 < argc) {
-            int c = atoi(argv[++i]);
-            if (c >= 1 && c <= NUM_CHANNELS) g_chan_idx = c - 1;
+        } else if (strcmp(a, "-r") == 0 && i + 1 < argc) {
+            if (!arg_int(argv[++i], 0, 60000, &v)) { fprintf(stderr, "-r: 0..60000 ms\n"); return 64; }
+            g_keepalive_ms = v;
+        } else if (strcmp(a, "-c") == 0 && i + 1 < argc) {
+            if (!arg_int(argv[++i], 1, NUM_CHANNELS, &v)) { fprintf(stderr, "-c: 1..%d\n", NUM_CHANNELS); return 64; }
+            g_chan_idx = v - 1;
+        } else if (strcmp(a, "-nopf") == 0) {
+            g_prefetch = 0;
+        } else if (strcmp(a, "-ntsc") == 0) {
+            g_ntsc = 1;
+        } else if (strcmp(a, "-pal") == 0) {
+            g_ntsc = 0;
+        } else if (strcmp(a, "-forceL") == 0 && i + 1 < argc) {
+            if (!arg_dbl(argv[++i], 500.0, 1200.0, &d)) { fprintf(stderr, "-forceL: 500..1200 samples\n"); return 64; }
+            g_force_L = d;
+        } else if (strcmp(a, "-dumpacq") == 0 && i + 1 < argc) {
+            g_dump_acq = argv[++i];
+        } else if (strcmp(a, "-dumplines") == 0 && i + 1 < argc) {
+            g_dump_lines = argv[++i];
+        } else if (strcmp(a, "-hb") == 0 && i + 1 < argc) {
+            g_hb_path = argv[++i];
+        } else if (strcmp(a, "-nohb") == 0) {
+            g_hb_on = 0;
+        } else if (strcmp(a, "-norestore") == 0) {
+            g_no_restore = 1;
+        } else {
+            fprintf(stderr, "%s: unknown option '%s' (see -h)\n", argv[0], a);
+            return 64;
         }
     }
 
     if (g_watch) g_bw10 = 0;
     g_sub = g_bw10 ? SUB_SIZE_10 : SUB_SIZE_20;
     init_ring_geometry();
-    printf("sdr_analog_live (ring 0xFAD76780, %d MHz, %s, %s)\n",
+    printf("sdr_analog_live (ring 0xFAD76780, %d MHz, %s, %s, %s)\n",
            g_bw10 ? 10 : 20, g_watch ? "Watch Mode 0x41" : "scan 0x66",
-           g_fast ? "FAST: integer line-locked interlaced skip-line" : "burst: streaming copy+FM, NEON render");
+           g_fast ? "FAST: integer line-locked interlaced skip-line" : "burst: streaming copy+FM, NEON render",
+           g_ntsc ? "NTSC 525/59.94" : "PAL 625/50");
     signal(SIGINT, handle_sig);
     signal(SIGTERM, handle_sig);
+    signal(SIGHUP, handle_sig);          // adb session died: shut down instead of dying mid-push
+    pthread_t th_hb;
+    int have_hb = 0;
+    if (g_hb_on && g_hb_path && pthread_create(&th_hb, NULL, hb_thread, NULL) == 0) have_hb = 1;
     pin_cpu(0);
     init_pal_tables();
 
@@ -1321,6 +1597,13 @@ int main(int argc, char **argv) {
     }
     const uint8_t *ring = ring_map + RING_OFF;
     const volatile uint32_t *ring32 = (const volatile uint32_t *)ring;
+
+    if (g_copbench) {
+        bench_ring_copy(ring);
+        munmap((void *)ring_map, RING_MAP_LEN);
+        close(mem_fd);
+        return 0;
+    }
 
     dlopen("/system/lib/libduml_osal.so", RTLD_NOW | RTLD_GLOBAL);
     void *hal_h = dlopen("/system/lib/libduml_hal.so", RTLD_NOW | RTLD_GLOBAL);
@@ -1417,32 +1700,47 @@ int main(int argc, char **argv) {
     dc.fb = (uint32_t *)fb_virt;
 
     // duss_frame_buffer layout (from dji-moonlight-shim); 0x4e2c = RGBA8888_GOGGLES_V2.
-    *(void **)(dc.fb_desc + 0x0c) = dc.mem_handle;
-    *(uint32_t *)(dc.fb_desc + 0x10) = 0x4e2c;
-    *(uint32_t *)(dc.fb_desc + 0x20) = FB_W;
-    *(uint32_t *)(dc.fb_desc + 0x24) = FB_H;
-    *(uint32_t *)(dc.fb_desc + 0x28) = FB_W * 4;
-    *(uint32_t *)(dc.fb_desc + 0x2c) = 0;
-    *(uint32_t *)(dc.fb_desc + 0x30) = FB_H;
-    *(uint32_t *)(dc.fb_desc + 0x34) = fb_bytes;
-    *(uint32_t *)(dc.fb_desc + 0x68) = 1;
-    printf("DISPLAY READY plane=%d fb=%p phys=0x%08x\n", dc.plane_id, fb_virt, fb_phys);
+    fill_fb_desc(dc.fb_desc, dc.mem_handle, fb_bytes);
+    dc.fb_b = NULL;
+    dc.mem_handle_b = NULL;
+    dc.async = 0;
+    {
+        void *fb2_virt = NULL;
+        if (g_async_disp &&
+            hal_mem_alloc(ion_dev, &dc.mem_handle_b, fb_bytes, 0x400, 0, 0x17) == 0 &&
+            hal_mem_map(dc.mem_handle_b, &fb2_virt) == 0 && fb2_virt) {
+            dc.fb_b = (uint32_t *)fb2_virt;
+            fill_fb_desc(dc.fb_desc_b, dc.mem_handle_b, fb_bytes);
+            dc.async = 1;
+        } else {
+            dc.mem_handle_b = NULL;
+            dc.fb_b = NULL;
+        }
+    }
+    printf("DISPLAY READY plane=%d fb=%p phys=0x%08x double=%d\n", dc.plane_id, fb_virt, fb_phys, dc.async);
     fflush(stdout);
 
     float *g_fm = NULL, *g_lp = NULL;
     uint16_t *g_amp = NULL;
     uint8_t *g_chunk = NULL;
-    if (posix_memalign((void **)&g_fm, 64, sizeof(float) * DECIM_SAMPLES * BURST_MAX) != 0) g_fm = NULL;
-    if (posix_memalign((void **)&g_lp, 64, sizeof(float) * DECIM_SAMPLES * BURST_MAX) != 0) g_lp = NULL;
-    if (posix_memalign((void **)&g_chunk, 64, 8192) != 0) g_chunk = NULL;
-    g_amp = malloc(sizeof(uint16_t) * (DECIM_SAMPLES / 8) * BURST_MAX);
-    float *g_b4 = malloc(sizeof(float) * (DECIM_SAMPLES / 4) * BURST_MAX);
-    if (!g_fm || !g_lp || !g_amp || !g_chunk || !g_b4) {
-        fprintf(stderr, "alloc failed\n");
-        return 4;
+    float *g_b4 = NULL;
+    size_t chunk_bytes = 0;
+    int n_chunks = 0;
+    // Only the burst decoder needs these (~3.3 MB). On a 154 MB device that is a fifth
+    // of the free memory, and fast mode keeps its own (small) buffers in run_fast().
+    if (!g_fast) {
+        if (posix_memalign((void **)&g_fm, 64, sizeof(float) * DECIM_SAMPLES * BURST_MAX) != 0) g_fm = NULL;
+        if (posix_memalign((void **)&g_lp, 64, sizeof(float) * DECIM_SAMPLES * BURST_MAX) != 0) g_lp = NULL;
+        if (posix_memalign((void **)&g_chunk, 64, 8192) != 0) g_chunk = NULL;
+        g_amp = malloc(sizeof(uint16_t) * (DECIM_SAMPLES / 8) * BURST_MAX);
+        g_b4 = malloc(sizeof(float) * (DECIM_SAMPLES / 4) * BURST_MAX);
+        if (!g_fm || !g_lp || !g_amp || !g_chunk || !g_b4) {
+            fprintf(stderr, "alloc failed\n");
+            return 4;
+        }
+        chunk_bytes = g_bw10 ? (FM_CHUNK_OUT * 4) : (FM_CHUNK_OUT * 8);
+        n_chunks = DECIM_SAMPLES / FM_CHUNK_OUT;
     }
-    const size_t chunk_bytes = g_bw10 ? (FM_CHUNK_OUT * 4) : (FM_CHUNK_OUT * 8);
-    const int n_chunks = DECIM_SAMPLES / FM_CHUNK_OUT;
 
     memset(g_img, 0, sizeof(g_img));
     memset(g_row_valid, 0, sizeof(g_row_valid));
@@ -1471,9 +1769,29 @@ int main(int argc, char **argv) {
     int ok_flag[BURST_MAX], clip_flag[BURST_MAX], chan_of[BURST_MAX];
 
     if (g_fast) {
+        if (dc.async && !g_blitbench) {
+            pthread_mutex_init(&dc.mu, NULL);
+            pthread_cond_init(&dc.cv_work, NULL);
+            dc.pending = dc.quit = 0;
+            if (pthread_create(&dc.th_push, NULL, display_push_thread, &dc) != 0) {
+                fprintf(stderr, "push thread failed; using synchronous display\n");
+                dc.async = 0;
+            } else {
+                printf("DISPLAY async push thread started\n");
+                fflush(stdout);
+            }
+        }
         if (g_blitbench) run_blitbench(&dc); else
         run_fast(&dc, ring, ring32, max_sec, dump_ppm);
         g_quit = 1;
+        if (dc.async) {
+            pthread_mutex_lock(&dc.mu);
+            dc.quit = 1;
+            pthread_cond_broadcast(&dc.cv_work);
+            pthread_mutex_unlock(&dc.mu);
+            pthread_join(dc.th_push, NULL);
+            dc.async = 0;
+        }
     } else {
     while (!g_quit) {
         maybe_display(&dc);
@@ -1669,6 +1987,7 @@ int main(int argc, char **argv) {
     }
     pthread_join(th_rf, NULL);
     pthread_join(th_in, NULL);
+    if (have_hb) pthread_join(th_hb, NULL);
     send_watch_exit();
 
     memset(dc.fb, 0, (size_t)FB_W * FB_H * 4);
