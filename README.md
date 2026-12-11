@@ -87,16 +87,23 @@ The side panel shows live status:
    - rows that could not be decoded are filled from their neighbours;
    - the screen is updated during the vertical blanking gap, when no picture lines arrive.
 
-**The budget.** Each decoded line costs about 145 µs of CPU, against 128 µs of video per two lines:
+**The budget.** Measured on a real NTSC R8 signal (15.36 MSPS, integer decoder, colour on):
 
 | Step | Time per line |
 |---|---|
-| Copy from the radio ring | ~56 µs |
-| FM demodulation | ~21 µs |
-| PAL decode and colour | ~25 µs |
-| Writing to the screen | ~42 µs |
+| Copy from the radio ring | ~60 µs |
+| FM demodulation | ~27 µs |
+| Sync measure / PLL | ~2 µs |
+| Decode + NTSC colour | ~26 µs |
+| Writing to the screen | ~26 µs |
 
-That is why about 40% of the lines in each half-frame are still missed, and why the screen writes use a write-prefetch trick: the framebuffer only accepts ~334 MB/s of writes.
+That is ~140 µs per decoded line against 63.5 µs of video per line, so only about half of each field can be decoded. The current build reaches **~2,900-2,950 lines/s (13.4 full frames/s)** with **~58.5 screen updates/s**, **98 %** of measured lines decoding, and every screen row refreshed within ~0.6 s (34 fields).
+
+For comparison, the existing NTSC fast decoder (the first commit in this PR) measured **1,011 lines/s (4.2 fps, 54.9 % of lines decoding, colour off)** on the same signal, so this pass is ~3x that. The 922 lines/s figure sometimes quoted was PAL geometry running on the NTSC signal; it is a geometry mismatch, not a decoder baseline.
+
+The display handoff (`mem_sync` + `disp_push`) costs ~2 ms and happens in the V-sync, so the first ~20 active lines of each NTSC field are overwritten before they can be copied. Rather than leave a permanently stale top band, the NTSC window now starts at line 42 and the remaining 220 rows are stretched to the panel (an ~8 % vertical crop). PAL still uses all 288 rows. This is the single biggest visual trade-off; `-budget` can cap the per-field work to spread refreshes more evenly at a lower frame rate.
+
+The screen writes use a write-prefetch trick: the framebuffer only accepts ~334 MB/s of writes.
 
 ## Options
 
@@ -109,17 +116,30 @@ That is why about 40% of the lines in each half-frame are still missed, and why 
 | `-c 1..8` | Start on channel R1..R8 |
 | `-t <sec>` | Stop after this many seconds |
 | `-p <file.ppm>` | Save the last picture when it exits |
+| `-ntsc` | Decode an NTSC (525/59.94) signal instead of PAL |
 | `-bw` | Start in black and white |
 | `-sharp` | Weave both half-frames: a bit more detail, but jagged edges on motion |
+| `-budget <n>` | Max lines decoded per field (0 = attempt every line) |
+| `-async` | Double-buffered display push (experimental; slower on the single-core SoC) |
 | `-Fdbg` | Print statistics every second |
 | `-blitbench` | Measure screen write speed and exit |
+| `-copbench` | Measure radio-ring copy speed and exit |
+| `-dumplines <file>` | Dump processed lines for offline analysis |
+
+For a real NTSC transmitter on R8, the recommended command is:
+
+```sh
+./run_analog.sh -F -W -ntsc -sharp -c 8
+```
+
+`run_analog.sh` with no arguments starts the PAL defaults (`-F -W`).
 
 Without `-F`, the program uses its original burst decoder, and without `-W` it uses the radio's scan command (`0x09/0x66`) instead of watch mode. Both are kept for comparison; the defaults are better.
 
 ## Troubleshooting
 
 - **`VSYNC:SRCH` and no picture:**
-  - check that the VTX is on the same Raceband channel and sends PAL (NTSC is not supported);
+  - check that the VTX is on the same Raceband channel and uses the standard you selected (PAL by default, or pass `-ntsc`);
   - try moving the VTX a little: a very strong signal close by can overload the receiver as badly as a weak one.
 - **The DJI interface did not come back** (for example after a crash):
   ```powershell

@@ -21,7 +21,7 @@
 #define FI_SYNCH_MIN 2200
 #define FI_SYNCH_MAX 13038
 
-typedef struct { int sync, bp, sync_h; int edge; int32_t bur_c, bur_s; } fi_meas_t;
+typedef struct { int sync, bp, sync_h; int edge; int edge_found; int32_t bur_c, bur_s; } fi_meas_t;
 typedef struct {
     int black;
     int gain_q16;
@@ -50,7 +50,8 @@ static const int16_t fi_sinq_tab[257] = {
 32767
 };
 
-#define FI_SC_INC32 1239729657u   // round(2^32 * 4433618.75 / 15.36e6): subcarrier phase per sample
+#define FI_SC_INC32 1239729657u   // round(2^32 * 4433618.75 / 15.36e6): PAL subcarrier per sample
+#define FI_SC_INC32_NTSC 1000913455u  // round(2^32 * 3579545.45 / 15.36e6): NTSC subcarrier
 
 static int16_t fi_lo_c14[1024], fi_lo_s14[1024];
 static int16_t fi_cx15[FI_NG * 8] __attribute__((aligned(16)));
@@ -104,8 +105,12 @@ static inline int fi_gain_q16(int sync_h) {
 }
 
 static __attribute__((unused)) void fi_init(void) {
+    // The burst correlator and the chroma demodulator must use the selected
+    // standard's subcarrier. PAL and NTSC differ by 0.85 MHz; using PAL's table in
+    // NTSC mode demodulates the chroma at the wrong frequency (grey picture).
+    const uint32_t inc = g_ntsc ? FI_SC_INC32_NTSC : FI_SC_INC32;
     for (int k = 0; k < 1024; k++) {
-        uint16_t ph = (uint16_t)((FI_SC_INC32 * (uint32_t)k) >> 16);
+        uint16_t ph = (uint16_t)((inc * (uint32_t)k) >> 16);
         int16_t c, s;
         fi_sincos_q14(ph, &c, &s);
         fi_lo_c14[k] = c;
@@ -114,7 +119,7 @@ static __attribute__((unused)) void fi_init(void) {
     for (int x = 0; x < FI_NG * 8; x++) {
         int xx = x < FI_IMG_W ? x : FI_IMG_W - 1;
         fi_kx[x] = FI_ACT + (xx * FI_ACTLEN) / FI_IMG_W;
-        uint16_t ph = (uint16_t)((FI_SC_INC32 * (uint32_t)fi_kx[x]) >> 16);
+        uint16_t ph = (uint16_t)((inc * (uint32_t)fi_kx[x]) >> 16);
         int c = fi_sinq((uint16_t)(ph + 16384)), s = fi_sinq(ph);
         fi_cx15[x] = (int16_t)(x < FI_IMG_W ? c : 0);
         fi_sx15[x] = (int16_t)(x < FI_IMG_W ? -s : 0);
@@ -197,9 +202,9 @@ static __attribute__((unused)) int fi_measure(const int16_t *fm, fi_meas_t *m) {
     int sync = ss / 40, bp = sb / 40;
     int sync_h = bp - sync;
     int mid = sync + sync_h / 2;
-    int edge = 0;
+    int edge = 0, edge_found = 0;
     for (int k = -12; k <= 12; k++) {
-        if (fm[k] >= mid && fm[k + 1] < mid) { edge = k; break; }
+        if (fm[k] >= mid && fm[k + 1] < mid) { edge = k; edge_found = 1; break; }
     }
     int64_t bc = 0, bs = 0;
     const int16_t *f = fm + edge;
@@ -212,9 +217,10 @@ static __attribute__((unused)) int fi_measure(const int16_t *fm, fi_meas_t *m) {
     m->bp = bp;
     m->sync_h = sync_h;
     m->edge = edge;
+    m->edge_found = edge_found;
     m->bur_c = (int32_t)(bc >> 14);
     m->bur_s = (int32_t)(bs >> 14);
-    return sync_h >= FI_SYNCH_MIN && sync_h <= FI_SYNCH_MAX;
+    return edge_found && sync_h >= FI_SYNCH_MIN && sync_h <= FI_SYNCH_MAX;
 }
 
 // Chroma rotation: rot = -24576 * v_sign - atan2(bur_s, bur_c) in BAM;

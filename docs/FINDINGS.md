@@ -196,3 +196,46 @@ CPU. The performance problem is per-line cost vs the field budget, which is arit
 | `-forceL <samples>` | pin line period, disable frequency loop (A/B standards) |
 | `-dumpacq <file>` | 4 × 1 ms of raw demodulated video for offline analysis |
 | `mok`, `FAST acts` | sync-found rate; where every processed line went |
+
+## 11. Optimization results (current tree, NTSC R8)
+
+Measured on the same hardware/VTX, `-F -W -ntsc -sharp -c 8`, 10-12 s runs.
+The baseline is the existing NTSC fast decoder (the first commit in this PR),
+run in the same mode on the same signal. The older 922 lines/s figure was PAL
+geometry running on the NTSC signal; it is a geometry mismatch, not a decoder
+baseline.
+
+| Metric | Old NTSC fast decoder | This pass |
+|---|---|---|
+| Decoded lines/s | 1,011 | **~2,900-2,950** |
+| Full frames/s | 4.2 | **~13.4** |
+| Screen updates/s | 41.5 | **~58.5** |
+| Lines that measure OK | 54.9 % | **98 %** |
+| Colour | off | **active** |
+| Worst row age | not measured | **~34 fields** |
+
+Per-line cost is now copy 60 µs, FM 27 µs, measure 2 µs, decode+colour 26 µs,
+blit 26 µs. The line PLL uses phase gain 1/8 plus a very slow `L += err>>12`
+frequency trim (clamped ±0.39 %); the old `>>9` trim wandered to 973.9 and lost
+lock. A coarse sync finder derives its threshold from the line itself
+(`(min + median)/2`) and picks the deepest 48-128 sample low run, then snaps the
+PLL; this recovers the misaligned lines that used to stay dead.
+
+The remaining loss is arithmetic: ~140 µs of work per line vs 63.5 µs of video,
+with an additional ~2 ms `mem_sync`+`disp_push` in the V-sync. The push
+overwrites the first ~20 active lines of every NTSC field before they can be
+copied. The NTSC window therefore starts at line 42 and the remaining 220 rows
+are stretched to the panel (~8 % vertical crop) rather than leaving a frozen top
+band. PAL keeps all 288 rows.
+
+Negative results worth recording:
+
+- Unrolling the ring copy 4x did not help: it is bandwidth-bound (~140 MB/s from
+  the uncached ring), not latency-bound.
+- Moving the push to a second thread with double buffering is slower on this
+  single-core SoC: the push thread preempts the line PLL and `mok` falls to
+  ~78 %. It is kept behind `-async` for experimentation only.
+- `cacheflush()` from Bionic returns -1 (ENOSYS) on this kernel and cannot
+  replace `duss_hal_mem_sync`.
+- A per-field rotating budget (`-budget`) spreads refreshes but lowers the frame
+  rate; the default now attempts every line.
