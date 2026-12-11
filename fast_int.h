@@ -15,8 +15,10 @@
 #define FI_NG     68
 #define FI_NB     135
 
-// valid sync_h range 0.45 .. 1.25 rad, in BAM
-#define FI_SYNCH_MIN 4694
+// valid sync_h range in BAM. The low end was 4694 (0.45 rad) on the author's hardware,
+// but a weak signal or a low-deviation camera gives ~3400 (0.33 rad) on every line and
+// then fi_measure rejects the whole picture. Anything above noise is worth decoding.
+#define FI_SYNCH_MIN 2200
 #define FI_SYNCH_MAX 13038
 
 typedef struct { int sync, bp, sync_h; int edge; int32_t bur_c, bur_s; } fi_meas_t;

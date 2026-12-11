@@ -19,6 +19,7 @@
 #include <sys/wait.h>
 #include <linux/input.h>
 #include <arm_neon.h>
+#include <sys/system_properties.h>
 
 // The I/Q ring starts at 0xFAD76780; mmap needs the page that contains it.
 #define RING_MAP_PHYS    0xFAD76000ULL
@@ -113,6 +114,10 @@ static int g_bw10 = 1;
 static int g_watch = 0;
 static int g_blitbench = 0;
 static int g_fast_dbg = 0;
+static double g_force_L = 0.0;   // -forceL: pin the line period (samples), 0 = track
+static int g_prefetch = 1;       // -nopf: disable the next-line ring prefetch
+static const char *g_dump_acq = NULL;   // -dumpacq: append raw demodulated slots here
+static int g_dump_acq_cnt = 0, g_dump_acq_max = 4;
 static int g_fast = 0;
 static size_t g_sub = SUB_SIZE_10;
 static int g_freq_off = 0;
@@ -122,12 +127,54 @@ static double g_disp_period_ms = 40.0;
 static uint32_t g_img[IMG_H][IMG_W];
 static uint8_t  g_row_valid[IMG_H];
 static uint8_t  g_row_dirty[IMG_H];
+static int      g_img_h = IMG_H;   // rows actually decoded: 288 for PAL, 240 for NTSC
+static int      g_ntsc = 0;        // 0 = PAL (default), 1 = NTSC
 static volatile int g_full_redraw = 1;
 
 static void handle_sig(int sig) {
     (void)sig;
     g_quit = 1;
 }
+
+// ---------------------------------------------------------------------------
+// Restore-on-exit. Every way out of this program (error return, Back key, -t,
+// SIGINT/SIGTERM) must leave the goggles usable: watch mode exited and the DJI
+// interface property back at 1. atexit() covers all of main()'s returns,
+// including the early failure paths that used to leave the radio in watch mode.
+// ---------------------------------------------------------------------------
+static volatile int g_radio_on = 0;     // 1 once a receive command was sent
+static int g_restore_done = 0;
+static int g_no_restore = 0;
+static const char *g_hb_path = "/tmp/sdr_analog.hb";
+static int g_hb_on = 1;
+
+static int prop_is(const char *name, const char *want) {
+    char cur[PROP_VALUE_MAX] = { 0 };
+    return __system_property_get(name, cur) > 0 && strcmp(cur, want) == 0;
+}
+
+// Set a system property and verify it stuck. __system_property_set() is a stub
+// on newer bionic, so fall back to setprop(1) (we run as root) and re-read.
+static int prop_force(const char *name, const char *val) {
+    if (prop_is(name, val)) return 1;
+    __system_property_set(name, val);
+    for (int i = 0; i < 3; i++) {
+        if (prop_is(name, val)) return 1;
+        pid_t pid = fork();
+        if (pid == 0) {
+            int dn = open("/dev/null", O_WRONLY);
+            if (dn >= 0) { dup2(dn, 1); dup2(dn, 2); close(dn); }
+            execl("/system/bin/setprop", "setprop", name, val, (char *)NULL);
+            _exit(127);
+        } else if (pid > 0) {
+            int st = 0;
+            waitpid(pid, &st, 0);
+        }
+        usleep(200000);
+    }
+    return prop_is(name, val);
+}
+
 
 static double now_ms(void) {
     struct timespec ts;
@@ -192,6 +239,7 @@ static void send_rf_scan_cmd(uint16_t freq_idx) {
         // 0x09/0x41 Watch Mode: freq (tag 1), bw (tag 4, ignored: always 30.72 MSPS), watch_mode (tag 0x0A).
         snprintf(payload, sizeof(payload), "01%02x%02x0400000a0100", lo, hi);
         send_mb_cmd("0x41", payload);
+        g_radio_on = 1;
         return;
     }
     int pos = snprintf(payload, sizeof(payload), "10%02x", g_bw10 ? 1 : 0);
@@ -199,11 +247,24 @@ static void send_rf_scan_cmd(uint16_t freq_idx) {
         pos += snprintf(payload + pos, sizeof(payload) - (size_t)pos, "%02x%02x", lo, hi);
     }
     send_mb_cmd("0x66", payload);
+    g_radio_on = 1;
 }
 
 static void send_watch_exit(void) {
-    if (g_watch) send_mb_cmd("0x41", "0a0000");
+    if (g_watch && g_radio_on) send_mb_cmd("0x41", "0a0000");
+    g_radio_on = 0;
 }
+
+static void restore_all(void) {
+    if (g_restore_done) return;
+    g_restore_done = 1;
+    if (g_no_restore) return;
+    send_watch_exit();
+    int ok = prop_force("dji.glasses_wm150_service", "1");
+    fprintf(stderr, "RESTORE watch=off dji_service=%s\n", ok ? "1" : "FAILED");
+    fflush(stderr);
+}
+
 
 // One 0x09/0x66 scan keeps the ring cycling for ~2 s. Resend when no fresh subframe was seen for 60 ms.
 static void *rf_tuner_thread(void *arg) {
@@ -308,6 +369,25 @@ static void *input_thread(void *arg) {
         }
     }
     close(fd);
+    return NULL;
+}
+
+// Liveness beacon for the launcher's watchdog: one unix timestamp write per
+// second (~11 B/s to tmpfs, no flash). If this stops, the launcher kills us and
+// restores the goggles instead of leaving a frozen screen and no DJI interface.
+static void *hb_thread(void *arg) {
+    (void)arg;
+    while (!g_quit) {
+        char buf[24];
+        int n = snprintf(buf, sizeof(buf), "%ld\n", (long)time(NULL));
+        int fd = open(g_hb_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fd >= 0) {
+            ssize_t w = write(fd, buf, (size_t)n);
+            (void)w;
+            close(fd);
+        }
+        for (int i = 0; i < 10 && !g_quit; i++) usleep(100000);
+    }
     return NULL;
 }
 
@@ -525,9 +605,9 @@ static int find_nearest_valid_row(int sy) {
 static void save_preview_ppm(const char *path) {
     FILE *f = fopen(path, "wb");
     if (!f) return;
-    fprintf(f, "P6\n%d %d\n255\n", IMG_W, IMG_H);
+    fprintf(f, "P6\n%d %d\n255\n", IMG_W, g_img_h);
     uint8_t line[IMG_W * 3];
-    for (int y = 0; y < IMG_H; y++) {
+    for (int y = 0; y < g_img_h; y++) {
         int ry = find_nearest_valid_row(y);
         const uint32_t *src = g_img[ry];
         for (int x = 0; x < IMG_W; x++) {
@@ -1243,68 +1323,149 @@ static int run_bench(const char *path) {
     return 0;
 }
 
+static void usage(const char *a0) {
+    fprintf(stderr,
+        "usage: %s [options]\n"
+        "  -F            fast line-locked decoder (recommended)\n"
+        "  -W            passive watch mode (recommended)\n"
+        "  -c 1..8       start on channel R1..R8\n"
+        "  -t <sec>      stop after this many seconds (0 = until Back)\n"
+        "  -p <file.ppm> save the last picture on exit\n"
+        "  -bw           start in black and white\n"
+        "  -sharp        weave both half-frames instead of bob\n"
+        "  -Fdbg         print statistics every second\n"
+        "  -hb <path>    liveness beacon file (default /tmp/sdr_analog.hb)\n"
+        "  -nohb         do not write the liveness beacon\n"
+        "  -norestore    leave dji.glasses_wm150_service alone on exit\n"
+        "  -blitbench    measure screen write speed and exit\n"
+        "  -w 20|10      capture bandwidth\n"
+        "  -o -5..5      frequency offset\n"
+        "  -lg / -nolg   accept / reject low-gain bursts (default: accept)\n"
+        "  -L <f> -b <n> -fps <n> -clip <rms> -noclip -r <ms>   tuning\n",
+        a0);
+}
+
+// Strict integer parse: reject "12abc", "", and out-of-range values instead of
+// silently turning them into 0 (atoi), which used to make "-t x" run forever.
+static int arg_int(const char *s, int lo, int hi, int *out) {
+    char *end = NULL;
+    errno = 0;
+    long v = strtol(s, &end, 10);
+    if (end == s || *end != '\0' || errno != 0 || v < lo || v > hi) return 0;
+    *out = (int)v;
+    return 1;
+}
+
+static int arg_dbl(const char *s, double lo, double hi, double *out) {
+    char *end = NULL;
+    double v = strtod(s, &end);
+    if (end == s || *end != '\0' || !(v >= lo && v <= hi)) return 0;
+    *out = v;
+    return 1;
+}
+
 int main(int argc, char **argv) {
     int max_sec = 0;
     const char *dump_ppm = NULL;
+    atexit(restore_all);
+
     for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "-t") == 0 && i + 1 < argc) {
-            max_sec = atoi(argv[++i]);
-        } else if (strcmp(argv[i], "-p") == 0 && i + 1 < argc) {
+        const char *a = argv[i];
+        int v = 0;
+        double d = 0.0;
+        if (a[0] != '-') {
+            fprintf(stderr, "%s: unexpected argument '%s' (see -h)\n", argv[0], a);
+            return 64;
+        }
+        if (strcmp(a, "-h") == 0 || strcmp(a, "--help") == 0) {
+            usage(argv[0]);
+            return 0;
+        } else if (strcmp(a, "-t") == 0 && i + 1 < argc) {
+            if (!arg_int(argv[++i], 0, 86400, &max_sec)) { fprintf(stderr, "-t: 0..86400 seconds\n"); return 64; }
+        } else if (strcmp(a, "-p") == 0 && i + 1 < argc) {
             dump_ppm = argv[++i];
-        } else if (strcmp(argv[i], "-bw") == 0) {
+        } else if (strcmp(a, "-bw") == 0) {
             g_color_mode = 0;
-        } else if (strcmp(argv[i], "-lg") == 0) {
+        } else if (strcmp(a, "-lg") == 0) {
             g_accept_low_gain = 1;
-        } else if (strcmp(argv[i], "-nolg") == 0) {
+        } else if (strcmp(a, "-nolg") == 0) {
             g_accept_low_gain = 0;
-        } else if (strcmp(argv[i], "-L") == 0 && i + 1 < argc) {
-            g_lag_max = atof(argv[++i]);
-        } else if (strcmp(argv[i], "-b") == 0 && i + 1 < argc) {
-            g_burst = atoi(argv[++i]);
-            if (g_burst < 1) g_burst = 1;
-            if (g_burst > BURST_MAX) g_burst = BURST_MAX;
-        } else if (strcmp(argv[i], "-bench") == 0 && i + 1 < argc) {
+        } else if (strcmp(a, "-L") == 0 && i + 1 < argc) {
+            if (!arg_dbl(argv[++i], 0.0, 1000.0, &d)) { fprintf(stderr, "-L: 0..1000\n"); return 64; }
+            g_lag_max = (float)d;
+        } else if (strcmp(a, "-b") == 0 && i + 1 < argc) {
+            if (!arg_int(argv[++i], 1, BURST_MAX, &v)) { fprintf(stderr, "-b: 1..%d\n", BURST_MAX); return 64; }
+            g_burst = v;
+        } else if (strcmp(a, "-bench") == 0 && i + 1 < argc) {
             init_pal_tables();
             return run_bench(argv[++i]);
-        } else if (strcmp(argv[i], "-w") == 0 && i + 1 < argc) {
-            g_bw10 = (atoi(argv[++i]) != 20);
-        } else if (strcmp(argv[i], "-W") == 0) {
+        } else if (strcmp(a, "-w") == 0 && i + 1 < argc) {
+            if (!arg_int(argv[++i], 10, 20, &v)) { fprintf(stderr, "-w: 10 or 20\n"); return 64; }
+            g_bw10 = (v != 20);
+        } else if (strcmp(a, "-W") == 0) {
             g_watch = 1;
-        } else if (strcmp(argv[i], "-F") == 0) {
+        } else if (strcmp(a, "-F") == 0) {
             g_fast = 1;
-        } else if (strcmp(argv[i], "-blitbench") == 0) {
+        } else if (strcmp(a, "-blitbench") == 0) {
             g_blitbench = 1;
             g_fast = 1;
-        } else if (strcmp(argv[i], "-Fdbg") == 0) {
+        } else if (strcmp(a, "-Fdbg") == 0) {
             g_fast_dbg = 1;
-        } else if (strcmp(argv[i], "-sharp") == 0) {
+        } else if (strcmp(a, "-sharp") == 0) {
             g_bob = 0;
-        } else if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) {
-            g_freq_off = atoi(argv[++i]);
-            if (g_freq_off < -5 || g_freq_off > 5) g_freq_off = 0;
-        } else if (strcmp(argv[i], "-fps") == 0 && i + 1 < argc) {
-            int f = atoi(argv[++i]);
-            if (f >= 5 && f <= 60) g_disp_period_ms = 1000.0 / f;
-        } else if (strcmp(argv[i], "-clip") == 0 && i + 1 < argc) {
-            g_clip_rms = (float)atof(argv[++i]);
-        } else if (strcmp(argv[i], "-noclip") == 0) {
+        } else if (strcmp(a, "-o") == 0 && i + 1 < argc) {
+            if (!arg_int(argv[++i], -5, 5, &v)) { fprintf(stderr, "-o: -5..5\n"); return 64; }
+            g_freq_off = v;
+        } else if (strcmp(a, "-fps") == 0 && i + 1 < argc) {
+            if (!arg_int(argv[++i], 5, 60, &v)) { fprintf(stderr, "-fps: 5..60\n"); return 64; }
+            g_disp_period_ms = 1000.0 / v;
+        } else if (strcmp(a, "-clip") == 0 && i + 1 < argc) {
+            if (!arg_dbl(argv[++i], 100.0, 20000.0, &d)) { fprintf(stderr, "-clip: 100..20000\n"); return 64; }
+            g_clip_rms = (float)d;
+        } else if (strcmp(a, "-noclip") == 0) {
             g_skip_clipped = 1;
-        } else if (strcmp(argv[i], "-r") == 0 && i + 1 < argc) {
-            g_keepalive_ms = atoi(argv[++i]);
-        } else if (strcmp(argv[i], "-c") == 0 && i + 1 < argc) {
-            int c = atoi(argv[++i]);
-            if (c >= 1 && c <= NUM_CHANNELS) g_chan_idx = c - 1;
+        } else if (strcmp(a, "-r") == 0 && i + 1 < argc) {
+            if (!arg_int(argv[++i], 0, 60000, &v)) { fprintf(stderr, "-r: 0..60000 ms\n"); return 64; }
+            g_keepalive_ms = v;
+        } else if (strcmp(a, "-c") == 0 && i + 1 < argc) {
+            if (!arg_int(argv[++i], 1, NUM_CHANNELS, &v)) { fprintf(stderr, "-c: 1..%d\n", NUM_CHANNELS); return 64; }
+            g_chan_idx = v - 1;
+        } else if (strcmp(a, "-nopf") == 0) {
+            g_prefetch = 0;
+        } else if (strcmp(a, "-ntsc") == 0) {
+            g_ntsc = 1;
+        } else if (strcmp(a, "-pal") == 0) {
+            g_ntsc = 0;
+        } else if (strcmp(a, "-forceL") == 0 && i + 1 < argc) {
+            if (!arg_dbl(argv[++i], 500.0, 1200.0, &d)) { fprintf(stderr, "-forceL: 500..1200 samples\n"); return 64; }
+            g_force_L = d;
+        } else if (strcmp(a, "-dumpacq") == 0 && i + 1 < argc) {
+            g_dump_acq = argv[++i];
+        } else if (strcmp(a, "-hb") == 0 && i + 1 < argc) {
+            g_hb_path = argv[++i];
+        } else if (strcmp(a, "-nohb") == 0) {
+            g_hb_on = 0;
+        } else if (strcmp(a, "-norestore") == 0) {
+            g_no_restore = 1;
+        } else {
+            fprintf(stderr, "%s: unknown option '%s' (see -h)\n", argv[0], a);
+            return 64;
         }
     }
 
     if (g_watch) g_bw10 = 0;
     g_sub = g_bw10 ? SUB_SIZE_10 : SUB_SIZE_20;
     init_ring_geometry();
-    printf("sdr_analog_live (ring 0xFAD76780, %d MHz, %s, %s)\n",
+    printf("sdr_analog_live (ring 0xFAD76780, %d MHz, %s, %s, %s)\n",
            g_bw10 ? 10 : 20, g_watch ? "Watch Mode 0x41" : "scan 0x66",
-           g_fast ? "FAST: integer line-locked interlaced skip-line" : "burst: streaming copy+FM, NEON render");
+           g_fast ? "FAST: integer line-locked interlaced skip-line" : "burst: streaming copy+FM, NEON render",
+           g_ntsc ? "NTSC 525/59.94" : "PAL 625/50");
     signal(SIGINT, handle_sig);
     signal(SIGTERM, handle_sig);
+    signal(SIGHUP, handle_sig);          // adb session died: shut down instead of dying mid-push
+    pthread_t th_hb;
+    int have_hb = 0;
+    if (g_hb_on && g_hb_path && pthread_create(&th_hb, NULL, hb_thread, NULL) == 0) have_hb = 1;
     pin_cpu(0);
     init_pal_tables();
 
@@ -1432,17 +1593,24 @@ int main(int argc, char **argv) {
     float *g_fm = NULL, *g_lp = NULL;
     uint16_t *g_amp = NULL;
     uint8_t *g_chunk = NULL;
-    if (posix_memalign((void **)&g_fm, 64, sizeof(float) * DECIM_SAMPLES * BURST_MAX) != 0) g_fm = NULL;
-    if (posix_memalign((void **)&g_lp, 64, sizeof(float) * DECIM_SAMPLES * BURST_MAX) != 0) g_lp = NULL;
-    if (posix_memalign((void **)&g_chunk, 64, 8192) != 0) g_chunk = NULL;
-    g_amp = malloc(sizeof(uint16_t) * (DECIM_SAMPLES / 8) * BURST_MAX);
-    float *g_b4 = malloc(sizeof(float) * (DECIM_SAMPLES / 4) * BURST_MAX);
-    if (!g_fm || !g_lp || !g_amp || !g_chunk || !g_b4) {
-        fprintf(stderr, "alloc failed\n");
-        return 4;
+    float *g_b4 = NULL;
+    size_t chunk_bytes = 0;
+    int n_chunks = 0;
+    // Only the burst decoder needs these (~3.3 MB). On a 154 MB device that is a fifth
+    // of the free memory, and fast mode keeps its own (small) buffers in run_fast().
+    if (!g_fast) {
+        if (posix_memalign((void **)&g_fm, 64, sizeof(float) * DECIM_SAMPLES * BURST_MAX) != 0) g_fm = NULL;
+        if (posix_memalign((void **)&g_lp, 64, sizeof(float) * DECIM_SAMPLES * BURST_MAX) != 0) g_lp = NULL;
+        if (posix_memalign((void **)&g_chunk, 64, 8192) != 0) g_chunk = NULL;
+        g_amp = malloc(sizeof(uint16_t) * (DECIM_SAMPLES / 8) * BURST_MAX);
+        g_b4 = malloc(sizeof(float) * (DECIM_SAMPLES / 4) * BURST_MAX);
+        if (!g_fm || !g_lp || !g_amp || !g_chunk || !g_b4) {
+            fprintf(stderr, "alloc failed\n");
+            return 4;
+        }
+        chunk_bytes = g_bw10 ? (FM_CHUNK_OUT * 4) : (FM_CHUNK_OUT * 8);
+        n_chunks = DECIM_SAMPLES / FM_CHUNK_OUT;
     }
-    const size_t chunk_bytes = g_bw10 ? (FM_CHUNK_OUT * 4) : (FM_CHUNK_OUT * 8);
-    const int n_chunks = DECIM_SAMPLES / FM_CHUNK_OUT;
 
     memset(g_img, 0, sizeof(g_img));
     memset(g_row_valid, 0, sizeof(g_row_valid));
@@ -1669,6 +1837,7 @@ int main(int argc, char **argv) {
     }
     pthread_join(th_rf, NULL);
     pthread_join(th_in, NULL);
+    if (have_hb) pthread_join(th_hb, NULL);
     send_watch_exit();
 
     memset(dc.fb, 0, (size_t)FB_W * FB_H * 4);

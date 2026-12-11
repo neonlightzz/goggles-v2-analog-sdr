@@ -11,6 +11,27 @@
 #define FRAME_LINES 625
 #define DOOMED_US  110
 
+// PAL and NTSC differ in line period, frame length, where the active window sits and
+// whether there is a V-axis switch. All of it is data, so one loop serves both.
+typedef struct {
+    const char *name;
+    int frame_lines;
+    double line_samples;
+    int v_a, v_b, v_span;            // frame lines carrying the two field V-syncs
+    int f1_a, f1_b, f1_row0;         // field 1 active lines, row = fl - f1_row0
+    int f2_a, f2_b, f2_row0;         // field 2 active lines
+    int pair_a, pair_b, pair_c, pair_d;
+    int img_h;                       // visible rows after bob interleave
+    int ntsc;
+} geo_t;
+
+// PAL: 625 lines, 64.00 us, active 25..311 / 339..625, 288 rows, V switch per frame.
+// NTSC: 525 lines, 63.556 us, active 22..261 / 284..523, 240 rows, no V switch.
+// row0 is the first *rendered* (odd fl) line so field 1 lands on even rows, matching how
+// fast_fill_field() fills parity 0 after the field-2 V-sync.
+static const geo_t GEO_PAL  = { "PAL",  625, 983.04, 3, 313, 310, 25, 311, 25, 339, 625, 338, 23, 337, 24, 336, 288, 0 };
+static const geo_t GEO_NTSC = { "NTSC", 525, 976.60, 3, 263, 260, 22, 261, 23, 284, 523, 284,  0,   0,  0,   0, 240, 1 };
+
 static inline int64_t now_us64(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -147,6 +168,23 @@ static inline int trk_intact(const trk_t *t, int r) {
     return t->r32[t->first_w[r]] == t->sl[r].first && t->r32[t->mark_w[r]] == t->sl[r].mark;
 }
 
+// Measured dead end, kept out of the hot path: PLD on this Device mapping is ignored
+// (copy 61.5us off vs 60.2us on). Hiding the ring-read latency needs real software
+// pipelining (issue the next line's vldm into registers, decode the current line, then
+// store), not a prefetch hint. Left here as the documented experiment.
+static inline void trk_prefetch_unused(const trk_t *t, int64_t s, int n) {
+    int64_t a0 = s / DECIM_SAMPLES, a1 = (s + n - 1) / DECIM_SAMPLES;
+    int q0 = trk_find(t, a0);
+    if (q0 < 0) return;
+    if (a1 != a0 && trk_find(t, a1) < 0) return;
+    const uint8_t *p = t->ring + (uint32_t)q0 * t->sub_bytes +
+                       (uint32_t)(s - a0 * DECIM_SAMPLES) * (uint32_t)t->bps;
+    uint32_t bytes = (uint32_t)n * (uint32_t)t->bps;
+    for (uint32_t i = 0; i < bytes; i += 64) {
+        __asm__ volatile("pld [%0]" ::"r"(p + i));
+    }
+}
+
 static const int16_t *trk_copy(const trk_t *t, int64_t s, int n, uint8_t *dst, int *r0, int *r1) {
     int64_t a0 = s / DECIM_SAMPLES, a1 = (s + n - 1) / DECIM_SAMPLES;
     int q0 = trk_find(t, a0), q1 = (a1 == a0) ? q0 : trk_find(t, a1);
@@ -155,8 +193,8 @@ static const int16_t *trk_copy(const trk_t *t, int64_t s, int n, uint8_t *dst, i
     if (q0 < 0 || q1 < 0) return NULL;
     uint32_t off = (uint32_t)(s - a0 * DECIM_SAMPLES) * (uint32_t)t->bps;
     uint32_t b0 = (uint32_t)q0 * t->sub_bytes + off;
-    uint32_t al = b0 & ~63u, lead = b0 - al;
     uint32_t nb = (uint32_t)n * (uint32_t)t->bps;
+    uint32_t al = b0 & ~63u, lead = b0 - al;
     if (a1 == a0) {
         vldm_copy(dst, t->ring + al, (lead + nb + 63u) & ~63u);
     } else {
@@ -173,7 +211,7 @@ static int16_t g_fy0[IMG_H], g_fyn[IMG_H];
 static void fast_disp_init(void) {
     memset(g_fyn, 0, sizeof(g_fyn));
     for (int fy = VIEW_H - 1; fy >= 0; fy--) {
-        int sy = (fy * IMG_H) / VIEW_H;
+        int sy = (fy * g_img_h) / VIEW_H;
         g_fy0[sy] = (int16_t)fy;
         g_fyn[sy]++;
     }
@@ -192,7 +230,7 @@ static inline void row_store_pf(uint32_t *d, const uint32_t *s, int nw, int pf_b
 
 // r1 = r0 + 1 in bob view: a field line covers its own row and the one below.
 static void fast_blit_src(disp_ctx_t *dc, const uint32_t *src, int r0, int r1) {
-    if (r1 >= IMG_H) r1 = IMG_H - 1;
+    if (r1 >= g_img_h) r1 = g_img_h - 1;
     for (int sx = 0; sx < IMG_W; sx += 4) {
         uint32x4_t p = vld1q_u32(src + sx);
         uint32x4x2_t z = vzipq_u32(p, p);
@@ -225,9 +263,9 @@ static void avg_rows(uint32_t *d, const uint32_t *a, const uint32_t *b) {
 }
 
 static void fast_fill_field(disp_ctx_t *dc, int parity, int32_t fid) {
-    for (int r = parity; r < IMG_H; r += 2) {
+    for (int r = parity; r < g_img_h; r += 2) {
         if (g_row_fid[r] == fid) continue;
-        int up = (r >= 2 && g_row_fid[r - 2] == fid), dn = (r + 2 < IMG_H && g_row_fid[r + 2] == fid);
+        int up = (r >= 2 && g_row_fid[r - 2] == fid), dn = (r + 2 < g_img_h && g_row_fid[r + 2] == fid);
         if (up && dn) {
             avg_rows(g_fillrow, g_img[r - 2], g_img[r + 2]);
             fast_blit_src(dc, g_fillrow, r, g_view_bob ? r + 1 : r);
@@ -287,15 +325,16 @@ static void merge_luma_keep_chroma(uint32_t *dst, const uint32_t *lum) {
 }
 
 typedef struct {
-    long rendered, measured, lost_late, stale, bad, noise, clipped;
+    long rendered, measured, lost_late, stale, bad, noise, clipped, mok;
     long vlocks, vchecks_ok, vchecks_bad, hacq_ok, hacq_fail, resyncs, stalls;
     long colour_lines, vpair_ok, vpair_bad, resync_acq, resync_vl, gap;
-    long dg_wide, dg_snap, dg_reacq, late_reacq, doomed;
+    long dg_wide, dg_snap, dg_reacq, late_reacq, doomed, period_seeded, vchk_fix;
+    long act_n[5];
     int64_t us_copy, us_fm, us_meas, us_render, us_blit;
     long prof_n;
 } fstat_t;
 
-static int64_t fast_acquire_h(const trk_t *t, uint8_t *cbuf, int16_t *afm, int *tip_out) {
+static int64_t fast_acquire_h(const trk_t *t, uint8_t *cbuf, int16_t *afm, int *tip_out, int64_t *period_out) {
     int64_t a = t->a_cmax;
     int64_t s0 = a * DECIM_SAMPLES;
     const int n = DECIM_SAMPLES - 16;
@@ -305,6 +344,17 @@ static int64_t fast_acquire_h(const trk_t *t, uint8_t *cbuf, int16_t *afm, int *
     if (t->bps == 4) fi_fm_1x(iq, afm, n);
     else fi_fm_2x(iq, afm, n);
     if (!trk_intact(t, r0)) return -1;
+    // -dumpacq: write the raw demodulated slot (15360 int16) so the real line
+    // period and sync layout can be measured offline instead of guessed.
+    if (g_dump_acq && g_dump_acq_cnt < g_dump_acq_max) {
+        int fd = open(g_dump_acq, O_WRONLY | O_CREAT | O_APPEND, 0644);
+        if (fd >= 0) {
+            ssize_t w = write(fd, afm, (size_t)n * sizeof(int16_t));
+            (void)w;
+            close(fd);
+            g_dump_acq_cnt++;
+        }
+    }
     const int nb = n / 16;
     static int32_t bm[DECIM_SAMPLES / 16];
     int hist[64];
@@ -342,6 +392,22 @@ static int64_t fast_acquire_h(const trk_t *t, uint8_t *cbuf, int16_t *afm, int *
             if (d >= 120 && d <= 126) ok2 = 1;
         }
         if (ok1 && ok2) {
+            if (g_fast_dbg) {
+                // Raw sync spacing, independent of the PLL: PAL = 983.0 samples,
+                // NTSC = 976.6 at 15.36 MSPS. Anything else means the capture rate
+                // or the standard assumption is wrong.
+                int shown = 0;
+                for (int k = i + 1; k < np && shown < 6; k++) {
+                    int d = starts[k] - starts[i];
+                    if (d >= 50 && d <= 75 && (k == i + 1 || shown == 0 || 1)) {
+                        printf("ACQ gap bin=%d samples=%d (%.3f us @15.36MSPS)\n",
+                               d, d * 16, d * 16 / 15.36);
+                        shown++;
+                    }
+                }
+                printf("ACQ starts=%d tip=%d\n", np, tip);
+                fflush(stdout);
+            }
             int base = 16 * starts[i];
             int e = base + 8;
             for (int k = base - 16; k < base + 16; k++) {
@@ -349,6 +415,33 @@ static int64_t fast_acquire_h(const trk_t *t, uint8_t *cbuf, int16_t *afm, int *
                 int m0 = (afm[k] + afm[k + 1] + afm[k + 2] + afm[k + 3]) >> 2;
                 int m1 = (afm[k + 4] + afm[k + 5] + afm[k + 6] + afm[k + 7]) >> 2;
                 if (m0 >= thr && m1 < thr) { e = k + 4; break; }
+            }
+            // Measure the line period from two refined edges instead of assuming the
+            // nominal one: a 0.5-sample error per line is 260 samples of phase drift per
+            // field, which is what kept unlocking the frame. Pick the follow-on start
+            // closest to the nominal spacing, not simply the first one in range.
+            if (period_out) {
+                *period_out = 0;
+                int want = (int)((L_NOM_Q16 >> 16) / 16 + 1) / 2 * 2;   // ~61 bins
+                int bestk = -1, bestd = 1 << 30;
+                for (int k = i + 1; k < np; k++) {
+                    int d = starts[k] - starts[i];
+                    if (d < 55 || d > 70) continue;
+                    int ad = d > want ? d - want : want - d;
+                    if (ad < bestd) { bestd = ad; bestk = k; }
+                }
+                if (bestk > 0) {
+                    int bx = 16 * starts[bestk], ex = -1;
+                    for (int q = bx - 16; q < bx + 16; q++) {
+                        if (q < 0 || q + 8 >= n) continue;
+                        int m0 = (afm[q] + afm[q + 1] + afm[q + 2] + afm[q + 3]) >> 2;
+                        int m1 = (afm[q + 4] + afm[q + 5] + afm[q + 6] + afm[q + 7]) >> 2;
+                        if (m0 >= thr && m1 < thr) { ex = q + 4; break; }
+                    }
+                    // Both edges refined: sample-accurate. Otherwise fall back to the bin grid.
+                    int64_t per = (ex >= 0) ? (int64_t)(ex - e) : (int64_t)(16 * (starts[bestk] - starts[i]));
+                    if (per > 900 && per < 1050) *period_out = per << 16;
+                }
             }
             *tip_out = tip;
             return s0 + 1 + e;
@@ -367,6 +460,9 @@ static void run_fast(disp_ctx_t *dc, const uint8_t *ring, const volatile uint32_
                      int max_sec, const char *dump_ppm) {
     fstat_t st;
     memset(&st, 0, sizeof(st));
+    const geo_t *G = g_ntsc ? &GEO_NTSC : &GEO_PAL;
+    int img_h = G->img_h;
+    g_img_h = img_h;
     fi_init();
     fast_disp_init();
 
@@ -393,10 +489,16 @@ static void run_fast(disp_ctx_t *dc, const uint8_t *ring, const volatile uint32_
 
     const int clip_sum_thr = (int)g_clip_rms;
     enum { S_RING, S_ACQ, S_RUN } state = S_RING;
-    int64_t P = 0, L = L_NOM_Q16, Lc = 0;
+    // -forceL pins the line period (samples) and disables the frequency loop, so the
+    // PAL (983.04) and NTSC (976.6) hypotheses can be compared on the same signal.
+    int64_t Lnom = g_force_L > 0.0 ? (int64_t)(g_force_L * 65536.0)
+                                   : (int64_t)(G->line_samples * 65536.0);
+    int64_t P = 0, L = Lnom, Lc = 0;
     int64_t Lc_pushed = -1;
     int vlocked = 0;
     int64_t Lc3 = 0;
+    int vser_run = 0, vser_kind = 0;
+    int64_t vser_lc = -1000;
     int vmiss = 0, bad_run = 0;
     int late_run = 0;
     int dg_post = 0;
@@ -485,11 +587,23 @@ static void run_fast(disp_ctx_t *dc, const uint8_t *ring, const volatile uint32_
             if (tk.a_cmax < 0 || tk.a_cmax == acq_last) continue;
             acq_last = tk.a_cmax;
             int tip = 0;
-            int64_t e = fast_acquire_h(&tk, cbuf, afm, &tip);
+            int64_t period_q16 = 0;
+            int64_t e = fast_acquire_h(&tk, cbuf, afm, &tip, &period_q16);
             if (e < 0) { st.hacq_fail++; continue; }
             st.hacq_ok++;
             P = e << 16;
-            L = L_NOM_Q16;
+            L = Lnom;
+            // Trust the measured period when it is sane: it is what the PLL would converge
+            // to anyway, only 200x faster, and it stops the per-field unlock cycle.
+            if (period_q16 > 0 && g_force_L <= 0.0) {
+                // Only accept a measurement within 1% of nominal: a mis-picked gap is far
+                // worse than the nominal value, which is already within 0.1% of the truth.
+                int64_t lo = Lnom - Lnom / 100, hi = Lnom + Lnom / 100;
+                if (period_q16 >= lo && period_q16 <= hi) {
+                    L = period_q16;
+                    st.period_seeded++;
+                }
+            }
             Lc = 0;
             tip_s = tip;
             bad_run = 0;
@@ -505,13 +619,13 @@ static void run_fast(disp_ctx_t *dc, const uint8_t *ring, const volatile uint32_
             enum { A_SKIP, A_MEAS, A_VCHK, A_PAIR, A_RENDER } act = A_SKIP;
             int fl = 0, row = -1;
             if (vlocked) {
-                int64_t d = (Lc - Lc3 + 2) % FRAME_LINES;
-                if (d < 0) d += FRAME_LINES;
+                int64_t d = (Lc - Lc3 + 2) % G->frame_lines;
+                if (d < 0) d += G->frame_lines;
                 fl = (int)d + 1;
                 // Push one line after the V checks (313, 3) so the ~2 ms push never makes them late.
-                if ((fl == 314 || fl == 4) && Lc != Lc_pushed) {
+                if ((fl == G->v_b + 1 || fl == G->v_a + 1) && Lc != Lc_pushed) {
                     Lc_pushed = Lc;
-                    fast_fill_field(dc, fl == 314 ? 0 : 1, fid);
+                    fast_fill_field(dc, fl == G->v_b + 1 ? 0 : 1, fid);
                     fid++;
                     fast_push(dc);
                     frames_win++;
@@ -519,19 +633,21 @@ static void run_fast(disp_ctx_t *dc, const uint8_t *ring, const volatile uint32_
                     trk_poll(&tk);
                     have_pair = 0;
                     th_init = 0;
-                    if (fl == 4) v_odd = -v_odd;           // 625 lines/frame: the V-switch of odd lines flips every frame
+                    // 625 lines/frame: the V-switch of odd lines flips every frame. NTSC has none.
+                    if (fl == G->v_a + 1 && !G->ntsc) v_odd = -v_odd;
                 }
                 if (fl & 1) {
-                    if (fl >= 25 && fl <= 311) { act = A_RENDER; row = fl - 25; }
-                    else if (fl >= 339 && fl <= 625) { act = A_RENDER; row = fl - 338; }
-                    else if (fl == 3 || fl == 313) act = A_VCHK;
-                    else if (fl == 23 || fl == 337) act = A_PAIR;
-                } else if (fl == 24 || fl == 336) {
+                    if (fl >= G->f1_a && fl <= G->f1_b) { act = A_RENDER; row = fl - G->f1_row0; }
+                    else if (fl >= G->f2_a && fl <= G->f2_b) { act = A_RENDER; row = fl - G->f2_row0; }
+                    else if (fl == G->v_a || fl == G->v_b) act = A_VCHK;
+                    else if (!G->ntsc && (fl == G->pair_a || fl == G->pair_b)) act = A_PAIR;
+                } else if (!G->ntsc && (fl == G->pair_c || fl == G->pair_d)) {
                     act = A_PAIR;
                 }
             } else {
-                act = (((Lc + Lc / 312) & 1) == 0) ? A_MEAS : A_SKIP;
+                act = (((Lc + Lc / (G->frame_lines / 2)) & 1) == 0) ? A_MEAS : A_SKIP;
             }
+            st.act_n[act]++;
 
             // Slot a is rewritten when subframe a+3 starts: skip windows that would be overwritten mid-copy.
             if ((act == A_RENDER || act == A_MEAS) && tk.have_ref &&
@@ -594,6 +710,7 @@ static void run_fast(disp_ctx_t *dc, const uint8_t *ring, const volatile uint32_
                     }
                 }
                 int64_t t3 = prof ? now_us64() : 0;
+                if (okl) st.mok++;
                 // Line 313 starts with a 2.35 us equalizing pulse that fi_measure sometimes accepts as a normal sync.
                 if (act != A_VCHK && okl) {
                     // PLL: phase gain 1/8, frequency gain 1/512 (Q16). Snap the phase after a pause or a wide-search hit.
@@ -603,10 +720,15 @@ static void run_fast(disp_ctx_t *dc, const uint8_t *ring, const volatile uint32_
                         st.dg_snap++;
                     } else {
                         P += err >> 3;
-                        L += err >> 9;
+                        if (g_force_L <= 0.0) L += err >> 9;
                     }
-                    if (L > L_NOM_Q16 + (L_NOM_Q16 >> 8)) L = L_NOM_Q16 + (L_NOM_Q16 >> 8);
-                    if (L < L_NOM_Q16 - (L_NOM_Q16 >> 8)) L = L_NOM_Q16 - (L_NOM_Q16 >> 8);
+                    // The clamp must be wider than a cheap VTX's clock error: PAL systems
+                    // tolerate +-0.4% but real cameras drift up to ~1% (and NTSC lines are
+                    // 0.65% shorter than PAL). +-3.1% keeps the PLL able to find the truth.
+                    if (g_force_L <= 0.0) {
+                        if (L > Lnom + (Lnom >> 5)) L = Lnom + (Lnom >> 5);
+                        if (L < Lnom - (Lnom >> 5)) L = Lnom - (Lnom >> 5);
+                    }
                     tip_s += (m.sync - tip_s) >> 4;
                     bp_s += (m.bp - bp_s) >> 4;
                     synch_s += (m.sync_h - synch_s) >> 4;
@@ -620,19 +742,54 @@ static void run_fast(disp_ctx_t *dc, const uint8_t *ring, const volatile uint32_
                     for (int k = 150; k < 400; k++) sa += f0[k];
                     for (int k = 650; k < 890; k++) sb += f0[k];
                     int mid = (tip_s + bp_s) >> 1;
-                    int A = (sa / 250) < mid, B = (sb / 240) < mid;
-                    if (A && !B) {                              // frame line 3
+                    (void)mid;
+                    int lvl_a = sa / 250, lvl_b = sb / 240;
+                    // A real field V-sync line has one half sitting on the sync tip and the
+                    // other on the blanking level; nothing else in a picture does that. The old
+                    // "below the midpoint" test fired on every dark picture line, and a lock
+                    // taken there rotated the frame map (visible as flashing).
+                    const int vband = 1800;
+                    int a_tip = abs(lvl_a - tip_s) < vband, a_bp = abs(lvl_a - bp_s) < vband;
+                    int b_tip = abs(lvl_b - tip_s) < vband, b_bp = abs(lvl_b - bp_s) < vband;
+                    int A = a_tip && b_bp, B = a_bp && b_tip;
+                    int kind = A ? 1 : (B ? 2 : 0);
+                    if (g_fast_dbg && kind) {
+                        static int dbg_n;
+                        if (dbg_n < 12) {
+                            dbg_n++;
+                            printf("VCHK %s fl=%d Lc=%lld | tip=%d bp=%d sa=%d sb=%d\n",
+                                   kind == 1 ? "A" : "B", fl, (long long)Lc, tip_s, bp_s, lvl_a, lvl_b);
+                        }
+                    }
+                    // The V-blank spans several lines, so any detection inside its window
+                    // confirms the frame. Requiring one exact line meant the extra hits were
+                    // counted as misses and the lock was dropped every field.
+                    if (kind == 1) {                            // field V-sync A
                         if (!vlocked) { Lc3 = Lc; vlocked = 1; st.vlocks++; vmiss = 0; }
-                        else if (fl == 3) { st.vchecks_ok++; vmiss = 0; }
-                    } else if (!A && B) {                       // frame line 313
-                        if (!vlocked) { Lc3 = Lc - 310; vlocked = 1; st.vlocks++; vmiss = 0; }
-                        else if (fl == 313) { st.vchecks_ok++; vmiss = 0; }
+                        else if (fl >= G->v_a && fl <= G->v_a + 10) { st.vchecks_ok++; vmiss = 0; }
+                        else {
+                            // Outside the window: the origin is off by that much. Small errors
+                            // are real drift (field = 262.5 lines, counter is integer).
+                            int err = fl - G->v_a;
+                            if (err > G->frame_lines / 2) err -= G->frame_lines;
+                            if (err < -G->frame_lines / 2) err += G->frame_lines;
+                            if (err != 0 && err <= 12 && err >= -12) { Lc3 += err; st.vchk_fix++; }
+                        }
+                    } else if (kind == 2) {                     // field V-sync B
+                        if (!vlocked) { Lc3 = Lc - G->v_span; vlocked = 1; st.vlocks++; vmiss = 0; }
+                        else if (fl >= G->v_b && fl <= G->v_b + 10) { st.vchecks_ok++; vmiss = 0; }
+                        else {
+                            int err = fl - G->v_b;
+                            if (err > G->frame_lines / 2) err -= G->frame_lines;
+                            if (err < -G->frame_lines / 2) err += G->frame_lines;
+                            if (err != 0 && err <= 12 && err >= -12) { Lc3 += err; st.vchk_fix++; }
+                        }
                     }
                     if (act == A_RENDER || act == A_PAIR) {
                         st.bad++;
                         if (!is_clipped && ++bad_run > 40) { st.dg_reacq++; state = S_ACQ; vlocked = 0; g_vsync_locked = 0; break; }
                     }
-                    if (act == A_VCHK && !((fl == 3 && A && !B) || (fl == 313 && !A && B))) {
+                    if (act == A_VCHK && !kind) {
                         st.vchecks_bad++;
                         if (++vmiss >= 4) { vlocked = 0; g_vsync_locked = 0; }
                     }
@@ -727,16 +884,20 @@ static void run_fast(disp_ctx_t *dc, const uint8_t *ring, const volatile uint32_
 
     int64_t run_us = now_us64() - t_start;
     if (dump_ppm) {
-        for (int r = 0; r < IMG_H; r++)
+        for (int r = 0; r < img_h; r++)
             for (int x = 0; x < IMG_W; x++)
                 g_img[r][x] = dc->fb[(g_fy0[r] + g_fyn[r] / 2) * FB_W + VIEW_X0 + 2 * x];
         save_preview_ppm(dump_ppm);
     }
     double rs = run_us * 1e-6;
-    printf("FAST run=%.1fs rendered=%ld (%.0f lines/s = %.1f full frames/s) measured=%ld lost_late=%ld stale=%ld "
-           "bad=%ld noise=%ld clipped=%ld colour=%ld\n",
-           rs, st.rendered, st.rendered / rs, st.rendered / rs / IMG_H, st.measured, st.lost_late, st.stale,
+    printf("FAST run=%.1fs rendered=%ld (%.0f lines/s = %.1f full frames/s) measured=%ld mok=%ld (%.1f%%) "
+           "lost_late=%ld stale=%ld bad=%ld noise=%ld clipped=%ld colour=%ld\n",
+           rs, st.rendered, st.rendered / rs, st.rendered / rs / img_h, st.measured, st.mok,
+           st.measured ? 100.0 * st.mok / st.measured : 0.0,
+           st.lost_late, st.stale,
            st.bad, st.noise, st.clipped, st.colour_lines);
+    printf("FAST acts: skip=%ld meas=%ld vchk=%ld pair=%ld render=%ld\n",
+           st.act_n[0], st.act_n[1], st.act_n[2], st.act_n[3], st.act_n[4]);
     printf("FAST lock: vlocks=%ld vcheck ok/bad=%ld/%ld hacq ok/fail=%ld/%ld resyncs=%ld stalls(50ms)=%ld "
            "stall=%.1f%% vpair ok/bad=%ld/%ld pushes=%d (%.1f/s) slot_starts=%lld line_period=%.4f samples\n",
            st.vlocks, st.vchecks_ok, st.vchecks_bad, st.hacq_ok, st.hacq_fail, st.resyncs, st.stalls,

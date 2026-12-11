@@ -2,3 +2,10 @@
 sdr_analog_live
 *.ppm
 *.bin
+*.png
+*.log
+vchk.txt
+__pycache__/
+
+# third-party WTFOS source tree (not ours to vendor)
+wtfos-main/
