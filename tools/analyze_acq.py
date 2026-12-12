@@ -8,7 +8,7 @@ slot. It tells you, without trusting the decoder:
 
   * whether anything is actually transmitting (white noise => corr ~0, std ~18k)
   * the true line period, from the sync-pulse spacing and the autocorrelation peak
-  * whether that period is PAL (983.04) or NTSC (976.6) samples at 15.36 MSPS
+  * whether that period is PAL (983.04) or NTSC (976.213) samples at 15.36 MSPS
 """
 import sys
 import numpy as np
@@ -53,7 +53,7 @@ def report(path, slot_no=1):
     delta = 0.5 * (y0 - y2) / (y0 - 2 * y1 + y2) if (y0 - 2 * y1 + y2) != 0 else 0.0
     period = pk + delta
     print(f"  autocorr period: {period:.2f} samples = {period / FS * 1e6:.3f} us = {FS / period:.1f} Hz line rate")
-    for name, ref in (("PAL", 983.04), ("NTSC", 976.6)):
+    for name, ref in (("PAL", 983.04), ("NTSC", 976.213333333333)):
         print(f"    vs {name:4s} ({ref:.2f}): {(period - ref) / ref * 100:+.2f}%")
 
 

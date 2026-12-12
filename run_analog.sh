@@ -3,6 +3,8 @@
 #
 #   /tmp/run_analog.sh              fast mode, passive watch mode (-F -W)
 #   /tmp/run_analog.sh -c 3 -t 120  your own flags
+#   /tmp/run_analog.sh -F -shadow -yuv -nosync -ntsc -c 8
+#                                   DMA-shadow ring: ~57us/line less copy (10 MHz scan)
 #
 # Guarantees, in this order:
 #   1. preflight: nothing is paused unless every prerequisite is present;

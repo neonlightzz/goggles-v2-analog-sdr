@@ -17,3 +17,10 @@ hal_local/
 plane_probe
 plane_probe.c
 DeepSeek-Logo.*
+
+# probe binaries (sources are tracked)
+*_probe
+
+# local probes, captures and research (kept out of the PR)
+probes/
+wiki_wtfos/

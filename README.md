@@ -1,6 +1,6 @@
 # DJI Goggles V2 as an analog FPV receiver (SDR proof of concept)
 
-**A proof of concept that turns the stock DJI FPV Goggles V2 into a 5.8 GHz analog (PAL) FPV receiver, with no extra hardware.**
+**A proof of concept that turns the stock DJI FPV Goggles V2 into a 5.8 GHz analog (PAL/NTSC) FPV receiver, with no extra hardware.**
 
 The goggles' digital radio is put in a passive listen-only mode. The raw radio samples it captures are read straight from RAM, and the goggles' own ARM processor demodulates and decodes them into live analog video on the goggles' screen.
 
@@ -11,12 +11,12 @@ It works: live colour video from an ordinary analog VTX, decoded entirely in sof
 - **No hardware mods.** No analog module or antenna change: only the radio the goggles already have.
 - **Leaves no trace.** Everything runs from RAM (`/tmp`) and is gone after a reboot. Nothing is flashed or written to the goggles' storage.
 - **Receive only.** It uses only passive receive commands; the goggles never transmit.
-- **Pure-integer signal path.** The FM demodulator and PAL decoder use fixed-point NEON code, with no floating point.
-- **Measured live** (channel R8, 10 s runs):
-  - ~3,700–4,000 decoded video lines per second;
-  - ~13–14 full 288-line pictures per second;
-  - ~48 screen updates per second;
-  - colour, with a stable frame lock (1–7 re-locks per 10 s).
+- **Pure-integer signal path.** The FM demodulator and PAL/NTSC decoders use fixed-point NEON code, with no floating point.
+- **Measured** (channel R8):
+  - ~8,700–9,800 decoded lines/s (~18–20 full 480-row pictures/s) on the deterministic synthetic NTSC source;
+  - ~4,500 lines/s and 80% line decode on the latest live NTSC VTX run;
+  - ~54–60 screen updates per second;
+  - colour, with a stable frame lock; native mode resolves 576 PAL / 480 NTSC rows.
 
 ## Quick start
 
@@ -62,24 +62,24 @@ The side panel shows live status:
 | `RMS` | Signal level: green is good, red is too weak |
 | `VSYNC` | `LOCK` = frame timing found, `SRCH` = searching |
 | `RX` | Reception health: green is good |
-| `BW` | Capture bandwidth: listen mode always captures 20 MHz |
+| `BW` | Capture bandwidth: `10M` scan or `20M` watch; `SHD` means the DMA shadow ring is active |
 
 ## How it works
 
-**1. Listen to the radio.** The program asks the goggles' radio, through DJI's own `dji_mb_ctrl` tool, to stay on one 5.8 GHz frequency in a passive "watch" mode (DUSS command `0x09/0x41`). The radio then keeps receiving and never transmits.
+**1. Listen to the radio.** The program asks the goggles' radio, through DJI's own `dji_mb_ctrl` tool, to stay on one 5.8 GHz frequency using passive scan (`0x09/0x66`) or "watch" mode (`0x09/0x41`). The radio then keeps receiving and never transmits.
 
 **2. Read the raw samples.** The radio's DMA writes raw I/Q samples (30.72 million per second) into a ring of three 1 ms slots at physical address `0xFAD76780`. The program reads this ring through `/dev/mem`, read-only.
    - The DMA follows a fixed 1 ms schedule, but pauses for ~3 ms every 15–25 ms and then restarts at slot 0.
    - So the program time-stamps every slot it sees on that schedule. That gives each sample an exact position in time, even across the pauses.
 
-**3. Lock onto video lines.** A PAL line lasts 64 µs (983.04 samples here); NTSC is 63.5 µs (976.6 samples). A fixed-point phase-locked loop predicts where each line starts.
+**3. Lock onto video lines.** A PAL line lasts 64 µs (983.04 samples here); NTSC is 1/15734.2657 Hz = 63.5556 µs (976.213 samples). A fixed-point phase-locked loop predicts where each line starts.
    - Only the ~1,000 samples of each wanted line are copied out of the ring. Reading this memory is slow (~150 MB/s), so copying less is the main speed-up.
 
-**4. Lock onto frames.** The vertical sync pulses identify frame lines 3 and 313, so every decoded line gets its exact place in the 625-line frame.
+**4. Lock onto frames.** The vertical sync pulses identify the field-sync lines (PAL 3/313, NTSC 3/263), so every decoded line gets its exact place in the frame.
 
 **5. Decode.** Each line is FM-demodulated with an integer `atan2`, then decoded:
    - its sync, black level and colour burst are measured;
-   - it is converted to brightness and PAL colour;
+   - it is converted to brightness and PAL/NTSC colour;
    - the colour reference is smoothed along the field, which keeps hues steady.
 
 **6. Draw.** Only every other frame line is decoded, which halves the work:
@@ -87,8 +87,9 @@ The side panel shows live status:
    - rows that could not be decoded are filled from their neighbours;
    - the screen is updated during the vertical blanking gap, when no picture lines arrive;
    - with `-yuv` the framebuffer is NV12 and the display plane scans it directly; the 540-wide source is expanded to 1080 and the decoded rows to 810 in the blit, with no RGBA conversion.
+   - with `-native`, every field line is decoded instead: field 1 fills even source rows and field 2 fills odd rows of a 576-row PAL / 480-row NTSC weave.
 
-**The budget.** Measured on a real NTSC R8 signal (15.36 MSPS, integer decoder, colour on):
+**The budget.** Direct-ring path, measured on a real NTSC R8 signal (15.36 MSPS, integer decoder, colour on):
 
 | Step | Time per line |
 |---|---|
@@ -98,13 +99,37 @@ The side panel shows live status:
 | Decode + NTSC colour | ~26 µs |
 | Writing to the screen (NV12) | ~17 µs |
 
-That is ~135 µs per decoded line against 63.5 µs of video per line, so only about half of each field can be decoded. The current build reaches **~2,900-2,950 lines/s (13.4 full frames/s)** with **~58.5 screen updates/s**, **98 %** of measured lines decoding, and every screen row refreshed within ~0.6 s (34 fields).
+That is ~135 µs per decoded line against 63.5 µs of video per line, so the direct-ring path cannot decode every line. With the DMA shadow ring, the copy drops to ~1.7 µs and the same loop fits much closer to the line budget. On the deterministic synthetic NTSC source the current build reaches **~8,700–9,800 lines/s (~18–20 full 480-row pictures/s)** at **~99% `mok`** and **~59 pushes/s**; the latest live NTSC VTX run measured **80% `mok`**, ~4,500 lines/s and 54–60 pushes/s, limited by live radio/DMA delivery rather than the demodulator.
 
-For comparison, the existing NTSC fast decoder (the first commit in this PR) measured **1,011 lines/s (4.2 fps, 54.9 % of lines decoding, colour off)** on the same signal, so this pass is ~3x that. The 922 lines/s figure sometimes quoted was PAL geometry running on the NTSC signal; it is a geometry mismatch, not a decoder baseline.
+For comparison, the original NTSC fast decoder measured **1,011 lines/s (4.2 fps, 54.9 % of lines decoding, colour off)** on the same class of signal. The 922 lines/s figure sometimes quoted was PAL geometry running on the NTSC signal; it is a geometry mismatch, not a decoder baseline.
 
-The display handoff (`disp_push`) costs ~0.6 ms; `mem_sync` fails on this firmware and is skipped. It happens in the V-sync, so the first ~20 active lines of each NTSC field are overwritten before they can be copied. Rather than leave a permanently stale top band, the NTSC window now starts at line 42 and the remaining 220 rows are stretched to the panel (an ~8 % vertical crop). PAL still uses all 288 rows. This is the single biggest visual trade-off; `-budget` can cap the per-field work to spread refreshes more evenly at a lower frame rate.
+The display handoff (`disp_push`) costs ~0.6 ms; `mem_sync` fails on this firmware and is skipped. It happens in the V-sync, so the first ~20 active lines of each NTSC field can be overwritten before they are copied. The default path starts at line 42 and stretches the remaining 220 rows to the panel (an ~8 % vertical crop); `-native` instead uses the full 22..261 / 285..524 window and the true 480-row weave. `-budget` can cap per-field work to spread refreshes more evenly at a lower frame rate.
 
 The screen writes use a write-prefetch trick: the framebuffer only accepts ~334 MB/s of writes.
+
+## DMA shadow ring (`-shadow`)
+
+The single biggest remaining cost was copying each line out of the uncached RF ring
+(~57 µs/line at 20 MHz, ~28 µs at 10 MHz). `-shadow` uses the goggles' otherwise-idle
+DW AXI DMA controller (channel 2) to copy each completed 10 MHz subframe (60 KB) into a
+four-slot, **cacheable** ION shadow in the background (~0.7–1.3 ms measured). The
+decoder then reads cached DDR instead of device memory, and falls back to the live
+ring when a slot is not ready.
+
+Measured on the goggles (VTX off, 10 MHz scan, 8 s A/B on the same binary):
+
+| per decoded line | direct ring | `-shadow` |
+|---|---:|---:|
+| ring/DDR copy | 28.0 µs | **4.7 µs** |
+| total (copy+FM+measure+render+blit) | ~99 µs | **~70 µs** |
+
+That is most of the way to the 63.5 µs line budget. DMA health over 8 s was
+`starts=4239 done=4239 err=0` with a byte-identical spot-check. If a shadow slot is not
+ready yet, the decoder falls back to the live ring, so a DMA hiccup can only reduce
+bandwidth, never blank the screen. `-shadow` forces the 10 MHz scan path because watch
+mode is fixed at 20 MHz, where one DMA channel cannot keep up. See
+[`docs/SHADOW_RING.md`](docs/SHADOW_RING.md) for the design and the cacheable-ION
+finding that made it possible.
 
 ## Options
 
@@ -114,7 +139,10 @@ The screen writes use a write-prefetch trick: the framebuffer only accepts ~334 
 |---|---|
 | `-F` | Fast line-locked decoder (recommended) |
 | `-W` | Passive watch mode (recommended) |
+| `-shadow` | DMA the uncached RF ring into cacheable DDR before decoding (forces 10 MHz scan; removes ~57 µs/line of copy; see `docs/SHADOW_RING.md`) |
 | `-c 1..8` | Start on channel R1..R8 |
+| `-f <MHz>` | Tune an explicit frequency instead of `-c` |
+| `-sim <file>` | Feed a raw 15.36 MSPS interleaved int16 I/Q file through the real fast decoder and display path (no radio; for synthetic/Pluto captures) |
 | `-t <sec>` | Stop after this many seconds |
 | `-p <file.ppm>` | Save the last picture when it exits |
 | `-ntsc` | Decode an NTSC (525/59.94) signal instead of PAL |
@@ -123,19 +151,23 @@ The screen writes use a write-prefetch trick: the framebuffer only accepts ~334 
 | `-nv21` | Swap U/V in the NV12 blit (use if red/blue look reversed) |
 | `-bw` | Start in black and white |
 | `-sharp` | Weave both half-frames: a bit more detail, but jagged edges on motion |
+| `-native` | Decode **every** field line into a true 2× weave (576 PAL / 480 NTSC rows): field 1 on even rows, field 2 on odd rows. Full vertical resolution at native field rate; use `-yuv` for the lowest-cost output |
 | `-budget <n>` | Max lines decoded per field (0 = attempt every line) |
+| `-acqthr <n>` | Add an offset to the adaptive acquisition threshold (default 0; useful for unusually weak/strong signals) |
 | `-async` | Double-buffered display push (experimental; caused visible pulsing on this panel) |
 | `-Fdbg` | Print statistics every second |
 | `-blitbench` | Measure screen write speed and exit |
 | `-copbench` | Measure radio-ring copy speed and exit |
 | `-dumplines <file>` | Dump processed lines for offline analysis |
 
-For a real NTSC transmitter on R8, the recommended command is:
+For maximum fidelity on a real NTSC transmitter on R8, use the DMA shadow ring
+(10 MHz scan, cache-speed line reads):
 
 ```sh
-./run_analog.sh -F -yuv -nosync -W -ntsc -c 8
+./run_analog.sh -F -shadow -yuv -nosync -ntsc -c 8
 ```
 
+The conservative passive-watch alternative is `-F -yuv -nosync -W -ntsc -c 8`.
 `run_analog.sh` with no arguments starts the PAL defaults (`-F -W`).
 
 Without `-F`, the program uses its original burst decoder, and without `-W` it uses the radio's scan command (`0x09/0x66`) instead of watch mode. Both are kept for comparison; the defaults are better.
@@ -164,9 +196,10 @@ Please keep these if you change the code:
 
 ## Known limitations and ideas
 
-- **Missed lines.** About 40% of each half-frame's lines are still missed (CPU time and radio pauses), which can show as thin bands during fast motion.
-  - The biggest win would be a cheaper screen path. `-yuv` writes NV12 straight to the display plane, so the RGBA conversion and full-width 32-bit blit are gone; the plane still has fixed 1440x810 geometry and does not scale smaller buffers.
-- **Raceband only.** Other bands (A/B/E/F/L) are open.
+- **Live delivery gaps.** The synthetic source sustains ~99% line decode, but the latest live NTSC run decoded 80% of measured lines. Radio pauses and DMA-shadow fallbacks still leave missing rows, visible mainly during motion.
+  - The biggest remaining win is reliable live delivery into the shadow ring. `-yuv` already removes the RGBA conversion; the display plane still has fixed 1440x810 geometry and does not scale smaller buffers.
+- **Unmeasured glass-to-glass latency.** Decode and push costs are measured, but a side-by-side optical latency comparison against the AV input has not been done.
+- **Raceband shortcuts.** `-c` covers R1–R8; use `-f <MHz>` for an explicit frequency within the radio's tuning range.
 - **Weak signals.** Weak-signal behaviour could be better.
 - **Single core.** The radio's DSPs are locked by TrustZone, and Linux sees only one CPU core, so all the work runs on that core.
 
@@ -191,6 +224,9 @@ Tips that saved a lot of time:
 | `fast_mode.c` | Fast mode: ring tracker, line and frame lock, line decoding and drawing |
 | `fast_int.h` | Pure-integer NEON kernels: FM demodulator, line measurement, PAL to RGB |
 | `run_analog.sh` | Safe launcher with automatic cleanup |
+| `docs/SHADOW_RING.md` | DMA shadow-ring design, measured copy costs, cacheable-ION finding |
+| `tools/analog_signal.py` | Standards-exact PAL/NTSC synthetic I/Q generator |
+| `tools/test_analog_signal.py` | Synthetic waveform and decoder-reference regression tests |
 
 ## License
 

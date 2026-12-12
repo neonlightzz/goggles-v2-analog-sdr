@@ -39,6 +39,7 @@
 
 #define IMG_W            540
 #define IMG_H            288
+#define IMG_H_MAX        640   // -native: 2x field rows (PAL 576, NTSC 480)
 #define FB_W             1440
 #define FB_H             810
 #define VIEW_X0          180
@@ -100,6 +101,7 @@ static volatile sig_atomic_t g_quit = 0;
 static volatile int g_chan_idx = 7;
 static volatile int g_color_mode = 1;
 static int g_bob = 1;
+static int g_native = 0;   // -native: every field line into a 2x weave (full vertical res)
 static int g_yuv_out = 0;        // -yuv: write NV12 to the display plane
 static int g_no_sync = 0;        // -nosync: skip the (always failing) ion cache ioctl
 static int g_nv21 = 0;           // -nv21: write V,U instead of U,V
@@ -129,15 +131,48 @@ static const char *g_dump_acq = NULL;   // -dumpacq: append raw demodulated slot
 static int g_dump_acq_cnt = 0, g_dump_acq_max = 4;
 static const char *g_dump_lines = NULL; // -dumplines: append processed lines for offline analysis
 static int g_dump_lines_cnt = 0, g_dump_lines_max = 200;
+// -sim <file>: feed raw 15.36 MSPS interleaved int16 I/Q from a file through the
+// real fast decoder and display path. This validates line/frame lock, native
+// rendering and NV12 output without depending on RF coupling or a transmitter.
+static const char *g_sim_file = NULL;
+static uint8_t *g_sim_data = NULL;
+static size_t g_sim_bytes = 0;
+static uint8_t *g_sim_ring = NULL;
+static size_t SUB_START_W[3], SUB_END_W[3];   // ring marker word offsets
 static int g_fast = 0;
 static size_t g_sub = SUB_SIZE_10;
 static int g_freq_off = 0;
-static float g_clip_rms = 2800.0f;
+// -f <MHz>: tune an explicit frequency instead of the R1..R8 table. The radio
+// takes a 16-bit index where MHz = idx + 3186 (R1 2472 -> 5658, R8 2731 -> 5917),
+// so this lets a Pluto reference probe any point of the front end's range.
+static int g_custom_mhz = 0;
+#define FREQ_IDX_OFFSET 3186
+static uint16_t chan_freq_idx(int ch) {
+    if (g_custom_mhz > 0) return (uint16_t)(g_custom_mhz - FREQ_IDX_OFFSET);
+    return CHANNELS[ch].freq_idx;
+}
+static float g_clip_rms = 12000.0f;  // this VTX's sync_h is 8k-13k; 2800 falsely clipped 34% of lines
 static double g_disp_period_ms = 40.0;
 
-static uint32_t g_img[IMG_H][IMG_W];
-static uint8_t  g_row_valid[IMG_H];
-static uint8_t  g_row_dirty[IMG_H];
+// -shadow: DMA the live ring into a cacheable ION ring, then decode from cache.
+// Requires the 10 MHz scan path (watch mode only offers 20 MHz). See docs.
+static int      g_shadow = 0;
+static int      g_sh_split = 1;   // -shfull: force full-slot copies (latency A/B)
+static int      g_acq_thr_adj = 0;    // acquisition threshold. Live TinyWhoop test
+                                     // (R8, 3 m, 25 mW, NTSC): 0 gave mok 60.2%/3192
+                                     // lines/s vs -512 17.7%/253 in native+shadow.
+                                     // -512 remains available via -acqthr -512.
+static uint8_t *g_shadow_virt = NULL;
+static uint32_t g_shadow_phys = 0;
+static uint32_t g_shadow_bytes = 0;
+static void    *g_shadow_mem = NULL;
+static void    *g_shadow_sync_mem = NULL;
+static int    (*g_shadow_sync)(void *, int) = NULL;
+static int    (*g_shadow_sync_ext)(void *, int, uint32_t, uint32_t) = NULL;
+
+static uint32_t g_img[IMG_H_MAX][IMG_W];
+static uint8_t  g_row_valid[IMG_H_MAX];
+static uint8_t  g_row_dirty[IMG_H_MAX];
 static int      g_img_h = IMG_H;   // rows actually decoded: 288 for PAL, 240 for NTSC
 static int      g_ntsc = 0;        // 0 = PAL (default), 1 = NTSC
 static volatile int g_full_redraw = 1;
@@ -320,8 +355,53 @@ static void restore_all(void) {
 
 
 // One 0x09/0x66 scan keeps the ring cycling for ~2 s. Resend when no fresh subframe was seen for 60 ms.
+// Deterministic ring writer for -sim. It reproduces the radio's 1 ms slot flow:
+// a new 60 KB subframe is copied at each 1 ms boundary, the start+mark words are
+// updated then, and the end word one slot later. The tracker and decoder above
+// are unchanged, so timestamps, DMA-gap handling and the PLL see the same shape
+// as live data (only the uncached /dev/mem read cost is absent).
+static void *sim_ring_thread(void *arg) {
+    (void)arg;
+    struct sched_param sp;
+    sp.sched_priority = 10;
+    pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp);
+    struct timespec next;
+    clock_gettime(CLOCK_MONOTONIC, &next);
+    size_t pos = 0;
+    int slot = 0, prev = -1;
+    uint32_t seq = 1;
+    for (;;) {
+        next.tv_nsec += 1000000;
+        while (next.tv_nsec >= 1000000000L) { next.tv_nsec -= 1000000000L; next.tv_sec++; }
+        if (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, NULL) != 0) break;
+        if (g_quit) break;
+        if (prev >= 0) *(uint32_t *)(g_sim_ring + SUB_END_W[prev] * 4) = seq;  // prior slot complete
+        uint8_t *dst = g_sim_ring + (size_t)slot * g_sub;
+        size_t left = g_sub, off = pos;
+        while (left) {
+            size_t n = g_sim_bytes - off;
+            if (n > left) n = left;
+            memcpy(dst + (g_sub - left), g_sim_data + off, n);
+            left -= n;
+            off = (off + n) % g_sim_bytes;
+        }
+        *(uint32_t *)(g_sim_ring + SUB_START_W[slot] * 4) = seq;
+        *(uint32_t *)(g_sim_ring + (SUB_START_W[slot] + 0x6000u / 4) * 4) = seq;
+        prev = slot;
+        slot = (slot + 1) % 3;
+        pos = (pos + g_sub) % g_sim_bytes;
+        seq++;
+    }
+    return NULL;
+}
+
 static void *rf_tuner_thread(void *arg) {
     (void)arg;
+    // Keep the radio fed even when the decode loop is busy: this thread only
+    // sleeps and sends one command, so real-time priority cannot hog the core.
+    struct sched_param sp;
+    sp.sched_priority = 10;
+    pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp);
     double last_send = -10000.0;
     int last_ch = -1;
     while (!g_quit) {
@@ -336,7 +416,7 @@ static void *rf_tuner_thread(void *arg) {
         if (need_send) {
             g_retune_now = 0;
             last_ch = ch;
-            send_rf_scan_cmd((uint16_t)(CHANNELS[ch].freq_idx + g_freq_off));
+            send_rf_scan_cmd((uint16_t)(chan_freq_idx(ch) + g_freq_off));
             last_send = now_ms();
             g_retunes++;
         }
@@ -347,7 +427,6 @@ static void *rf_tuner_thread(void *arg) {
 
 // Accept subframe k only if its first word and the first word of k+1 changed 1.000 ms apart.
 // Between scans only subframe 0 is rewritten; subframes 1/2 keep stale data for seconds.
-static size_t SUB_START_W[3], SUB_END_W[3];
 static void init_ring_geometry(void) {
     for (int i = 0; i < 3; i++) {
         SUB_START_W[i] = (size_t)i * g_sub / 4;
@@ -797,7 +876,7 @@ static void fb_clear_window(disp_ctx_t *dc) {
 static void img_blank(void) {
     if (g_yuv_out) {
         // Neutral "black" in NV12: Y=16, U=V=128. Zero would decode as green.
-        for (int y = 0; y < IMG_H; y++)
+        for (int y = 0; y < g_img_h; y++)
             for (int x = 0; x < IMG_W; x++) g_img[y][x] = 0xFF808010u;
     } else {
         memset(g_img, 0, sizeof(g_img));
@@ -869,7 +948,10 @@ static void hud_dynamic(uint32_t *fb) {
     int lps = g_lps_disp;
 
     char buf[48];
-    snprintf(buf, sizeof(buf), "%s %d", CHANNELS[ch_idx].name, CHANNELS[ch_idx].freq_mhz);
+    if (g_custom_mhz > 0)
+        snprintf(buf, sizeof(buf), "F %d", g_custom_mhz);
+    else
+        snprintf(buf, sizeof(buf), "%s %d", CHANNELS[ch_idx].name, CHANNELS[ch_idx].freq_mhz);
     hud_line(fb, 14, 110, buf, 0xFFFFFFFF);
     hud_line(fb, 14, 190, color_mode ? "MODE:COLOR" : "MODE:B/W",
              color_mode ? 0xFF55FF88 : 0xFFDDDDDD);
@@ -884,7 +966,7 @@ static void hud_dynamic(uint32_t *fb) {
              vsync_locked ? 0xFF55FF88 : 0xFFFFAA33);
     snprintf(buf, sizeof(buf), "RX:%3d", g_rx_pct);
     hud_line(fb, 14, 350, buf, (g_rx_pct >= 70) ? 0xFF55FF88 : 0xFFFFAA33);
-    snprintf(buf, sizeof(buf), "BW:%dM", g_bw10 ? 10 : 20);
+    snprintf(buf, sizeof(buf), "BW:%dM%s", g_bw10 ? 10 : 20, g_shadow ? " SHD" : "");
     hud_line(fb, 14, 380, buf, 0xFF99AABB);
 }
 
@@ -1530,11 +1612,18 @@ static void usage(const char *a0) {
         "usage: %s [options]\n"
         "  -F            fast line-locked decoder (recommended)\n"
         "  -W            passive watch mode (recommended)\n"
+        "  -shadow       DMA-shadow the ring into cache and decode from DDR (10 MHz scan;\n"
+        "                removes ~57us/line of uncached copy; needs ~0.5 MB RAM)\n"
         "  -c 1..8       start on channel R1..R8\n"
+        "  -f <MHz>      tune an explicit frequency (3000..6000) instead of -c\n"
+        "  -sim <file>   inject raw 15.36 MSPS int16 I/Q through the real fast decoder\n"
+        "                and display path; no radio commands (synthetic/Pluto captures)\n"
         "  -t <sec>      stop after this many seconds (0 = until Back)\n"
         "  -p <file.ppm> save the last picture on exit\n"
         "  -bw           start in black and white\n"
         "  -sharp        weave both half-frames instead of bob\n"
+        "  -native       decode EVERY field line into a 2x weave (576/480 rows);\n"
+        "                field 1 even / field 2 odd, full vertical resolution\n"
         "  -yuv          NV12 display plane (less blit bandwidth, -F implied)\n"
         "  -nosync       skip duss_hal_mem_sync (it fails; test for stale frames)\n"
         "  -nv21         swap U/V in the NV12 blit (test red/blue order)\n"
@@ -1620,6 +1709,16 @@ int main(int argc, char **argv) {
             g_copbench = 1;
         } else if (strcmp(a, "-async") == 0) {
             g_async_disp = 1;
+        } else if (strcmp(a, "-shadow") == 0) {
+            g_shadow = 1;
+            g_fast = 1;
+            g_bw10 = 1;      // shadow ring only fits the 60 KB/ms 10 MHz stream
+            g_watch = 0;     // watch mode is fixed at 20 MHz; use scan 0x66
+        } else if (strcmp(a, "-shfull") == 0) {
+            g_sh_split = 0;  // A/B: one full-slot copy instead of two halves
+        } else if (strcmp(a, "-acqthr") == 0 && i + 1 < argc) {
+            if (!arg_int(argv[++i], -2000, 2000, &v)) { fprintf(stderr, "-acqthr: -2000..2000\n"); return 64; }
+            g_acq_thr_adj = v;
         } else if (strcmp(a, "-budget") == 0 && i + 1 < argc) {
             if (!arg_int(argv[++i], 0, 240, &v)) { fprintf(stderr, "-budget: 0..240 lines/field\n"); return 64; }
             g_budget = v;
@@ -1627,6 +1726,10 @@ int main(int argc, char **argv) {
             g_fast_dbg = 1;
         } else if (strcmp(a, "-sharp") == 0) {
             g_bob = 0;
+        } else if (strcmp(a, "-native") == 0) {
+            g_native = 1;
+            g_bob = 0;       // true weave: field 1 onto even rows, field 2 onto odd
+            g_fast = 1;
         } else if (strcmp(a, "-yuv") == 0) {
             g_yuv_out = 1;
             g_fast = 1;
@@ -1652,6 +1755,15 @@ int main(int argc, char **argv) {
         } else if (strcmp(a, "-c") == 0 && i + 1 < argc) {
             if (!arg_int(argv[++i], 1, NUM_CHANNELS, &v)) { fprintf(stderr, "-c: 1..%d\n", NUM_CHANNELS); return 64; }
             g_chan_idx = v - 1;
+        } else if (strcmp(a, "-f") == 0 && i + 1 < argc) {
+            if (!arg_int(argv[++i], 3000, 6000, &v)) { fprintf(stderr, "-f: 3000..6000 MHz\n"); return 64; }
+            g_custom_mhz = v;
+        } else if (strcmp(a, "-sim") == 0 && i + 1 < argc) {
+            g_sim_file = argv[++i];
+            g_fast = 1;
+            g_bw10 = 1;
+            g_watch = 0;
+            g_shadow = 0;   // no physical ring to DMA; the injected ring is cacheable
         } else if (strcmp(a, "-nopf") == 0) {
             g_prefetch = 0;
         } else if (strcmp(a, "-ntsc") == 0) {
@@ -1677,6 +1789,7 @@ int main(int argc, char **argv) {
         }
     }
 
+    if (g_shadow) { g_bw10 = 1; g_watch = 0; }
     if (g_watch) g_bw10 = 0;
     g_sub = g_bw10 ? SUB_SIZE_10 : SUB_SIZE_20;
     init_ring_geometry();
@@ -1693,24 +1806,63 @@ int main(int argc, char **argv) {
     pin_cpu(0);
     init_pal_tables();
 
-    int mem_fd = open("/dev/mem", O_RDONLY);
-    if (mem_fd < 0) {
-        perror("open /dev/mem");
-        return 1;
+    int mem_fd = -1;
+    const uint8_t *ring_map = NULL;
+    const uint8_t *ring = NULL;
+    const volatile uint32_t *ring32 = NULL;
+    if (g_sim_file) {
+        FILE *sf = fopen(g_sim_file, "rb");
+        if (!sf) { perror(g_sim_file); return 1; }
+        if (fseek(sf, 0, SEEK_END) != 0) { fclose(sf); return 1; }
+        long sz = ftell(sf);
+        rewind(sf);
+        if (sz < 1024 || (sz & 3)) {
+            fprintf(stderr, "-sim: file must be raw interleaved int16 I/Q (size %% 4 == 0)\n");
+            fclose(sf);
+            return 1;
+        }
+        g_sim_bytes = (size_t)sz;
+        if (posix_memalign((void **)&g_sim_data, 64, g_sim_bytes) != 0 || !g_sim_data) {
+            fclose(sf);
+            fprintf(stderr, "-sim: out of memory for %ld-byte file\n", sz);
+            return 1;
+        }
+        if (fread(g_sim_data, 1, g_sim_bytes, sf) != g_sim_bytes) {
+            fclose(sf);
+            fprintf(stderr, "-sim: short read\n");
+            return 1;
+        }
+        fclose(sf);
+        if (posix_memalign((void **)&g_sim_ring, 64, 3 * g_sub) != 0 || !g_sim_ring) {
+            fprintf(stderr, "-sim: out of memory for ring\n");
+            return 1;
+        }
+        memset(g_sim_ring, 0, 3 * g_sub);
+        ring = g_sim_ring;
+        ring32 = (const volatile uint32_t *)ring;
+        printf("SIM input %s: %zu bytes = %.3f ms of 15.36 MSPS I/Q\n",
+               g_sim_file, g_sim_bytes, g_sim_bytes / 4.0 / 15360.0);
+        fflush(stdout);
+    } else {
+        mem_fd = open("/dev/mem", O_RDONLY);
+        if (mem_fd < 0) {
+            perror("open /dev/mem");
+            return 1;
+        }
+        ring_map = mmap64(NULL, RING_MAP_LEN, PROT_READ, MAP_SHARED, mem_fd, (off64_t)RING_MAP_PHYS);
+        if (ring_map == MAP_FAILED) {
+            perror("mmap64");
+            close(mem_fd);
+            return 1;
+        }
+        ring = ring_map + RING_OFF;
+        ring32 = (const volatile uint32_t *)ring;
     }
-    const uint8_t *ring_map = mmap64(NULL, RING_MAP_LEN, PROT_READ, MAP_SHARED, mem_fd, (off64_t)RING_MAP_PHYS);
-    if (ring_map == MAP_FAILED) {
-        perror("mmap64");
-        close(mem_fd);
-        return 1;
-    }
-    const uint8_t *ring = ring_map + RING_OFF;
-    const volatile uint32_t *ring32 = (const volatile uint32_t *)ring;
 
     if (g_copbench) {
         bench_ring_copy(ring);
-        munmap((void *)ring_map, RING_MAP_LEN);
-        close(mem_fd);
+        if (ring_map) munmap((void *)ring_map, RING_MAP_LEN);
+        if (mem_fd >= 0) close(mem_fd);
         return 0;
     }
 
@@ -1855,6 +2007,30 @@ int main(int argc, char **argv) {
     printf("DISPLAY READY plane=%d fb=%p phys=0x%08x double=%d\n", dc.plane_id, fb_virt, fb_phys, dc.async);
     fflush(stdout);
 
+    // -shadow: a cacheable ION ring of four 60 KB subframes plus an LLI scratch
+    // area. The DMAC copies each completed ring slot here; the CPU then reads
+    // DDR cache instead of uncached /dev/mem (5.6 us vs 57 us per line).
+    if (g_shadow) {
+        uint32_t shsize = 4u * SUB_SIZE_10 + 4096u;
+        void *shv = NULL; uint32_t shp = 0;
+        if (hal_mem_alloc(ion_dev, &g_shadow_mem, shsize, 0x400, 0, 0x17) == 0 &&
+            hal_mem_map(g_shadow_mem, &shv) == 0 && shv &&
+            hal_mem_phys(g_shadow_mem, &shp) == 0 && shp) {
+            g_shadow_virt = (uint8_t *)shv;
+            g_shadow_phys = shp;
+            g_shadow_bytes = shsize;
+            g_shadow_sync = hal_mem_sync;
+            g_shadow_sync_ext = (int (*)(void *, int, uint32_t, uint32_t))
+                                dlsym(hal_h, "duss_hal_mem_sync_ext");
+            g_shadow_sync_mem = g_shadow_mem;
+            printf("SHADOW ring virt=%p phys=0x%08x size=%u cache=on\n", shv, shp, shsize);
+        } else {
+            fprintf(stderr, "shadow alloc failed; using direct ring\n");
+            g_shadow = 0;
+        }
+        fflush(stdout);
+    }
+
     float *g_fm = NULL, *g_lp = NULL;
     uint16_t *g_amp = NULL;
     uint8_t *g_chunk = NULL;
@@ -1885,9 +2061,15 @@ int main(int argc, char **argv) {
     g_dec.last_ch = g_chan_idx;
     g_dec.t_win = now_ms();
 
-    pthread_t th_rf, th_in;
+    pthread_t th_rf, th_in, th_sim;
+    int have_rf = 0, have_sim = 0;
     g_t_fpswin = now_ms();
-    pthread_create(&th_rf, NULL, rf_tuner_thread, NULL);
+    if (g_sim_file) {
+        have_sim = (pthread_create(&th_sim, NULL, sim_ring_thread, NULL) == 0);
+        if (!have_sim) { fprintf(stderr, "-sim: thread create failed\n"); return 4; }
+    } else {
+        have_rf = (pthread_create(&th_rf, NULL, rf_tuner_thread, NULL) == 0);
+    }
     pthread_create(&th_in, NULL, input_thread, NULL);
 
     double t_app_start = now_ms();
@@ -2120,7 +2302,8 @@ int main(int argc, char **argv) {
                g_push_ms_sum / (g_blit_n ? g_blit_n : 1));
     }
     }
-    pthread_join(th_rf, NULL);
+    if (have_rf) pthread_join(th_rf, NULL);
+    if (have_sim) pthread_join(th_sim, NULL);
     pthread_join(th_in, NULL);
     if (have_hb) pthread_join(th_hb, NULL);
     send_watch_exit();
@@ -2134,7 +2317,12 @@ int main(int argc, char **argv) {
     free(g_amp);
     free(g_chunk);
     free(g_b4);
-    munmap((void *)ring_map, RING_MAP_LEN);
-    close(mem_fd);
+    if (g_sim_file) {
+        free(g_sim_ring);
+        free(g_sim_data);
+    } else {
+        munmap((void *)ring_map, RING_MAP_LEN);
+        close(mem_fd);
+    }
     return 0;
 }
