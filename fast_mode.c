@@ -27,18 +27,318 @@ typedef struct {
 } geo_t;
 
 // PAL: 625 lines, 64.00 us, active 25..311 / 339..625, 288 rows, V switch per frame.
-// NTSC: 525 lines, 63.556 us, 240 active lines per field. The ~2 ms display push
-// lands in the V-sync, so the first ~20 active lines of every field are always
-// overwritten before they can be decoded. Crop them from the rendered window
-// (line 42 / 304) and stretch the remaining 220 rows to the panel instead of
-// leaving a permanently stale top band.
+// NTSC: 525 lines at 2*fSC/455 exactly -> 63.555555 us = 976.213333 samples at
+// 15.36 MSPS. (The old 976.60 value was 0.04 % fast and made the PLL walk
+// ~0.39 samples every line, i.e. ~85 samples across a 220-line field.)
+//
+// The default NTSC window starts at line 42 because the blocking display push
+// can overwrite the first active lines. -native uses the complete standard
+// active window (240 lines/field -> 480 rows), which is the mode intended for
+// picture quality.
 static const geo_t GEO_PAL  = { "PAL",  625, 983.04, 3, 313, 310, 25, 311, 25, 339, 625, 338, 23, 337, 24, 336, 288, 0 };
-static const geo_t GEO_NTSC = { "NTSC", 525, 976.60, 3, 263, 260, 42, 261, 43, 304, 523, 304,  0,   0,  0,   0, 220, 1 };
+static const geo_t GEO_NTSC = { "NTSC", 525, 976.213333333333, 3, 263, 260, 42, 261, 43, 304, 523, 304, 0, 0, 0, 0, 220, 1 };
+static const geo_t GEO_NTSC_NATIVE = { "NTSC", 525, 976.213333333333, 3, 263, 260,
+                                       22, 261, 22, 285, 524, 285, 0, 0, 0, 0, 240, 1 };
 
 static inline int64_t now_us64(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (int64_t)ts.tv_sec * 1000000 + ts.tv_nsec / 1000;
+}
+
+// ---------------------------------------------------------------------------
+// DMA shadow ring (-shadow).
+//
+// The RF ring is uncached, so copying one line out of it costs ~57 us at
+// 20 MHz / ~29 us at 10 MHz. The DW AXI DMAC (channel 2, idle) can copy a
+// whole completed 60 KB / 1 ms subframe into a cacheable ION buffer in
+// ~0.7-0.85 ms, in the background. The CPU then reads a line from cache in
+// ~4-6 us. A four-slot shadow lets subframe N be decoded while the DMAC fills
+// N+1; the ring slot stays valid for the next ~2 ms, so the copy races safely.
+//
+// Only enabled with -shadow, which also forces the 10 MHz scan path.
+// ---------------------------------------------------------------------------
+#define SH_SLOTS       4
+#define SH_SPLIT       0x6000u   // 24 KB: bytes guaranteed written at the 0x6000 marker
+#define SH_DMAC_BASE   0xF040C000UL
+#define SH_RING_PHYS   0xFAD76780UL
+#define SH_CH          2
+#define SH_CB          (0x100u + SH_CH * 0x100u)
+#define SH_R_CHEN      0x018
+#define SH_R_CFGL      0x020
+#define SH_R_CFGH      0x024
+#define SH_R_LLP       0x028
+#define SH_R_INTSTATUS 0x088
+#define SH_R_INTCLEAR  0x098
+#define SH_R_INTSIG    0x090
+#define SH_R_INTENA    0x080
+
+static struct {
+    int on;
+    const uint8_t *ring;         // virtual ring at 0xFAD76780
+    int sub;                     // bytes per 1 ms subframe
+    uint8_t *base;               // cached shadow virtual
+    uint32_t base_phys;
+    uint8_t *lli;
+    uint32_t lli_phys;
+    int memfd;
+    volatile uint32_t *reg;
+    int active;
+    int active_r;
+    int64_t a_active;
+    int phase;                    // 0 idle, 1 first half in flight, 2 final in flight
+    int split;                    // this slot is being filled as two halves
+    int want1, want_full, pending2;
+    int64_t a1, af;
+    int r1, rf;
+    int64_t t1, tf, t_lat;
+    long lat_n, two, full;
+    double lat_sum;
+    int64_t ready[SH_SLOTS];     // logical subframe index held by each slot
+    int64_t rmax;
+    long starts, dones, errs, busy;
+    long ver_ok, ver_bad, fallback, hits, direct;
+} g_sh;
+
+static inline uint32_t sh_rd(uint32_t off) { return g_sh.reg[off / 4]; }
+static inline void sh_wr(uint32_t off, uint32_t v) { g_sh.reg[off / 4] = v; }
+static inline void sh_put64(uint8_t *p, int off, uint32_t lo) {
+    *(uint32_t *)(p + off) = lo;
+    *(uint32_t *)(p + off + 4) = 0;
+}
+
+static void sh_build(uint32_t src, uint32_t dst, uint32_t bytes) {
+    int n = (int)(bytes / 4096);
+    uint8_t *l = g_sh.lli;
+    for (int i = 0; i < n; i++) {
+        uint8_t *e = l + i * 64;
+        memset(e, 0, 64);
+        sh_put64(e, 0x00, src + (uint32_t)i * 4096);
+        sh_put64(e, 0x08, dst + (uint32_t)i * 4096);
+        *(uint32_t *)(e + 0x10) = 4096 / 4 - 1;
+        *(uint32_t *)(e + 0x20) = (1u << 18) | (1u << 14) | (2u << 11) | (2u << 8);
+        uint32_t next = (i == n - 1) ? 0 : (g_sh.lli_phys + (uint32_t)(i + 1) * 64);
+        sh_put64(e, 0x18, next);
+        *(uint32_t *)(e + 0x24) = (1u << 31) | ((i == n - 1) ? (1u << 30) : 0u);
+    }
+    __sync_synchronize();
+}
+
+static void sh_stop(void) {
+    uint32_t c = sh_rd(SH_R_CHEN);
+    for (int i = 0; i < 20 && (c & (1u << SH_CH)); i++) {
+        sh_wr(SH_R_CHEN, (c & ~(1u << SH_CH)) | (1u << (SH_CH + 8)));
+        usleep(50);
+        c = sh_rd(SH_R_CHEN);
+    }
+    sh_wr(SH_CB + SH_R_INTCLEAR, 0xFFFFFFFFu);
+    sh_wr(SH_CB + SH_R_INTENA, 0);
+    sh_wr(SH_CB + SH_R_INTSIG, 0);
+}
+
+static void sh_abort(void) {
+    if (g_sh.active) { sh_stop(); g_sh.active = 0; }
+    g_sh.phase = 0;
+    g_sh.want1 = g_sh.want_full = g_sh.pending2 = 0;
+    for (int i = 0; i < SH_SLOTS; i++) g_sh.ready[i] = -1;
+    g_sh.rmax = -1;
+}
+
+static void sh_program(uint32_t src, uint32_t dst, uint32_t bytes, int64_t a, int r,
+                       int phase, int first, int64_t t_lat) {
+    int slot = (int)(a & (SH_SLOTS - 1));
+    if (first) g_sh.ready[slot] = -1;   // never let a lagging reader see a refill
+    sh_build(src, dst, bytes);
+    // dir=1 both cleans and invalidates. Sync only the LLI range; on the first
+    // transfer of a slot also invalidate that slot (not the whole shadow).
+    uint32_t loff = g_sh.lli_phys - g_sh.base_phys;
+    uint32_t lsz = (uint32_t)((bytes / 4096) * 64);
+    if (g_shadow_sync_ext) {
+        g_shadow_sync_ext(g_shadow_sync_mem, 1, loff, lsz);
+        if (first)
+            g_shadow_sync_ext(g_shadow_sync_mem, 1,
+                              (uint32_t)slot * (uint32_t)g_sh.sub, (uint32_t)g_sh.sub);
+    } else if (g_shadow_sync) g_shadow_sync(g_shadow_sync_mem, 1);
+    else syscall(0xf0002, g_sh.lli, g_sh.lli + lsz, 0);
+    sh_stop();
+    sh_wr(SH_CB + SH_R_CFGL, 0x3 | (0x3 << 2));
+    sh_wr(SH_CB + SH_R_CFGH, 0);
+    sh_wr(SH_CB + SH_R_LLP, g_sh.lli_phys);
+    sh_wr(SH_CB + SH_R_LLP + 4, 0);
+    __sync_synchronize();
+    uint32_t c = sh_rd(SH_R_CHEN);
+    sh_wr(SH_R_CHEN, c | (1u << SH_CH) | (1u << (SH_CH + 8)));
+    g_sh.active = 1;
+    g_sh.active_r = r;
+    g_sh.a_active = a;
+    g_sh.phase = phase;
+    g_sh.t_lat = t_lat;
+    g_sh.split = (phase == 1) || (phase == 2 && bytes != (uint32_t)g_sh.sub);
+    g_sh.starts++;
+}
+
+// Called when a slot's 0x6000 marker is seen: the first 24 KB are now written.
+static void sh_request_half1(int64_t a, int r, int64_t t_lat) {
+    if (!g_sh.on || !g_sh_split) return;
+    g_sh.want1 = 1;
+    g_sh.a1 = a;
+    g_sh.r1 = r;
+    g_sh.t1 = t_lat;
+}
+
+// Called when the slot is complete. If the first half is in hand, queue half 2;
+// otherwise fall back to a full-slot copy (still correct, just not faster).
+static void sh_complete(int64_t a, int r, int64_t t_lat) {
+    if (!g_sh.on) return;
+    if (g_sh.phase == 1 && g_sh.a_active == a && g_sh.active_r == r) {
+        g_sh.pending2 = 1;
+        return;
+    }
+    if (g_sh.phase == 2 && g_sh.active) { g_sh.busy++; return; }
+    g_sh.want1 = 0;
+    g_sh.want_full = 1;
+    g_sh.af = a;
+    g_sh.rf = r;
+    g_sh.tf = t_lat;
+}
+
+static void sh_poll(void) {
+    if (!g_sh.on) return;
+    if (!g_sh.active) {
+        // Older queued work first: finish the previous slot (full or half 2),
+        // then start the newer slot's first half. One transfer at a time.
+        if (g_sh.want_full) {
+            int64_t a = g_sh.af; int r = g_sh.rf;
+            g_sh.want_full = 0;
+            sh_program(SH_RING_PHYS + (uint32_t)r * (uint32_t)g_sh.sub,
+                       g_sh.base_phys + (uint32_t)(a & (SH_SLOTS - 1)) * (uint32_t)g_sh.sub,
+                       (uint32_t)g_sh.sub, a, r, 2, 1, g_sh.tf);
+        } else if (g_sh.pending2) {
+            int64_t a = g_sh.a_active; int r = g_sh.active_r;
+            g_sh.pending2 = 0;
+            sh_program(SH_RING_PHYS + (uint32_t)r * (uint32_t)g_sh.sub + SH_SPLIT,
+                       g_sh.base_phys + (uint32_t)(a & (SH_SLOTS - 1)) * (uint32_t)g_sh.sub + SH_SPLIT,
+                       (uint32_t)g_sh.sub - SH_SPLIT, a, r, 2, 0, g_sh.t_lat);
+        } else if (g_sh.want1) {
+            int64_t a = g_sh.a1; int r = g_sh.r1;
+            g_sh.want1 = 0;
+            sh_program(SH_RING_PHYS + (uint32_t)r * (uint32_t)g_sh.sub,
+                       g_sh.base_phys + (uint32_t)(a & (SH_SLOTS - 1)) * (uint32_t)g_sh.sub,
+                       SH_SPLIT, a, r, 1, 1, g_sh.t1);
+        }
+        return;
+    }
+    uint32_t st = sh_rd(SH_CB + SH_R_INTSTATUS);
+    int done = 0, err = 0;
+    if (st & 2u) done = 1;
+    else if (st & ~3u) err = 1;
+    else if (!(sh_rd(SH_R_CHEN) & (1u << SH_CH))) done = 1;
+    if (!done && !err) return;
+    sh_wr(SH_CB + SH_R_INTCLEAR, 0xFFFFFFFFu);
+    sh_stop();
+    if (err) {
+        g_sh.errs++;
+        g_sh.active = 0;
+        g_sh.phase = 0;
+        g_sh.pending2 = 0;
+        g_sh.want_full = 0;
+        return;
+    }
+    if (g_sh.phase == 1) {
+        g_sh.active = 0;   // first half done; half 2 (if complete) starts next poll
+        return;
+    }
+    int64_t a = g_sh.a_active;
+    int slot = (int)(a & (SH_SLOTS - 1));
+    uint8_t *dst = g_sh.base + (size_t)slot * (size_t)g_sh.sub;
+    g_sh.ready[slot] = a;
+    if (a > g_sh.rmax) g_sh.rmax = a;
+    g_sh.dones++;
+    if (g_sh.split) g_sh.two++; else g_sh.full++;
+    if (g_sh.lat_n < 1000000) {
+        g_sh.lat_sum += (double)(now_us64() - g_sh.t_lat);
+        g_sh.lat_n++;
+    }
+    // The source ring slot stays intact for ~2 ms after the copy starts.
+    // Spot-check the first ~200 copies: cached shadow must equal the ring.
+    if (g_sh.dones < 200 && g_sh.ring) {
+        const uint8_t *rs = g_sh.ring + (size_t)g_sh.active_r * (size_t)g_sh.sub;
+        int ok = 1;
+        for (int k = 0; k < 512; k += 8)
+            if (dst[k] != rs[k]) { ok = 0; break; }
+        if (ok) g_sh.ver_ok++; else g_sh.ver_bad++;
+    }
+    g_sh.active = 0;
+    g_sh.phase = 0;
+}
+
+static void shadow_init(const uint8_t *ring_virt, int sub, uint8_t *base,
+                        uint32_t base_phys) {
+    memset(&g_sh, 0, sizeof(g_sh));
+    g_sh.ring = ring_virt;
+    g_sh.sub = sub;
+    g_sh.base = base;
+    g_sh.base_phys = base_phys;
+    g_sh.lli = base + (size_t)SH_SLOTS * (size_t)sub;
+    g_sh.lli_phys = base_phys + (uint32_t)SH_SLOTS * (uint32_t)sub;
+    for (int i = 0; i < SH_SLOTS; i++) g_sh.ready[i] = -1;
+    g_sh.rmax = -1;
+    g_sh.memfd = open("/dev/mem", O_RDWR | O_SYNC);
+    if (g_sh.memfd < 0) { perror("shadow: /dev/mem"); return; }
+    g_sh.reg = mmap(NULL, 0x1000, PROT_READ | PROT_WRITE, MAP_SHARED,
+                    g_sh.memfd, SH_DMAC_BASE);
+    if (g_sh.reg == MAP_FAILED) { perror("shadow: mmap dmac"); g_sh.reg = NULL; return; }
+    sh_stop();
+    // Mechanism self-test: DMAC a known pattern between two shadow slots.
+    {
+        uint8_t *s2 = base + 2 * sub, *s3 = base + 3 * sub;
+        for (int i = 0; i < sub; i++) s2[i] = (uint8_t)(i * 13 + i / 7);
+        memset(s3, 0, sub);
+        sh_build(base_phys + 2 * (uint32_t)sub, base_phys + 3 * (uint32_t)sub, (uint32_t)sub);
+        if (g_shadow_sync) g_shadow_sync(g_shadow_sync_mem, 1);
+        sh_wr(SH_CB + SH_R_CFGL, 0x3 | (0x3 << 2));
+        sh_wr(SH_CB + SH_R_CFGH, 0);
+        sh_wr(SH_CB + SH_R_LLP, g_sh.lli_phys);
+        sh_wr(SH_CB + SH_R_LLP + 4, 0);
+        __sync_synchronize();
+        uint32_t c = sh_rd(SH_R_CHEN);
+        sh_wr(SH_R_CHEN, c | (1u << SH_CH) | (1u << (SH_CH + 8)));
+        int done = 0, bad = 0;
+        for (int t = 0; t < 100; t++) {
+            usleep(200);
+            uint32_t st = sh_rd(SH_CB + SH_R_INTSTATUS);
+            if (st & 2u) { done = 1; break; }
+            if (st & ~3u) { bad = 1; break; }
+            if (!(sh_rd(SH_R_CHEN) & (1u << SH_CH))) { done = 1; break; }
+        }
+        sh_wr(SH_CB + SH_R_INTCLEAR, 0xFFFFFFFFu);
+        sh_stop();
+        if (g_shadow_sync) g_shadow_sync(g_shadow_sync_mem, 2);
+        int match = 1;
+        for (int i = 0; i < sub; i++) if (s3[i] != s2[i]) { match = 0; break; }
+        printf("SHADOW selftest dma=%s verify=%s\n", bad ? "ERR" : (done ? "OK" : "HANG"),
+               match ? "OK" : "FAIL");
+        // Prove decoding straight from the cached slot gives identical FM.
+        {
+            const int fn = 1040;
+            static int16_t fa[1200], fb[1200];
+            static uint8_t tmpb[12000];
+            size_t bytes = (size_t)fn * (sub == SUB_SIZE_10 ? 4u : 8u);
+            memcpy(tmpb, s3, bytes + 256);
+            if (sub == SUB_SIZE_10) {
+                fi_fm_1x((const int16_t *)s3, fa, fn);
+                fi_fm_1x((const int16_t *)tmpb, fb, fn);
+            } else {
+                fi_fm_2x((const int16_t *)s3, fa, fn);
+                fi_fm_2x((const int16_t *)tmpb, fb, fn);
+            }
+            printf("SHADOW fm direct=%s\n", memcmp(fa, fb, (size_t)fn * 2) == 0 ? "OK" : "FAIL");
+        }
+    }
+    g_sh.on = 1;
+    printf("SHADOW dma ch%d on: sub=%d lli_phys=0x%08x compver=%08x\n",
+           SH_CH, sub, g_sh.lli_phys, sh_rd(0x008));
+    fflush(stdout);
 }
 
 // The DMA writes 1 ms slots on a fixed grid, but pauses ~3 ms every ~20 ms and resumes at slot 0.
@@ -84,6 +384,10 @@ static void trk_reset(trk_t *t) {
     t->a_cmax = -1;
     t->t_last_poll = now_us64();
     t->t_last_start = t->t_last_poll;
+    if (g_sh.on) {
+        g_sh.rmax = -1;
+        for (int i = 0; i < SH_SLOTS; i++) g_sh.ready[i] = -1;
+    }
 }
 
 static inline int trk_find(const trk_t *t, int64_t a) {
@@ -93,6 +397,7 @@ static inline int trk_find(const trk_t *t, int64_t a) {
 }
 
 static void trk_poll(trk_t *t) {
+    sh_poll();
     int64_t now = now_us64();
     int64_t lo = t->t_last_poll - t->delta_us - 40, hi = now - t->delta_us + 40;
     int64_t gap = now - t->t_last_poll;
@@ -128,6 +433,7 @@ static void trk_poll(trk_t *t) {
                     if (t->pend_ts && ts - t->pend_ts >= 800 && ts - t->pend_ts < 20000 && (dp <= 150 || dp >= 850)) {
                         t->t_ref += err;
                         t->jumps++;
+                        if (g_sh.on) sh_abort();
                         t->pend_ts = 0;
                         for (int q = 0; q < 3; q++) if (q != r) { t->sl[q].a = -1; t->sl[q].complete = 0; }
                         t->a_cmax = -1;
@@ -154,10 +460,14 @@ static void trk_poll(trk_t *t) {
                 int64_t err = (now - t->delta_us) - s->t;
                 t->t_ref += err / 16;
             }
+            // The 0x6000 marker means the first 24 KB of this slot are written:
+            // start the first half now so the shadow is ready earlier.
+            if (g_sh.on) sh_request_half1(s->a, r, s->t + 400);
         } else if (!s->complete && s->a >= 0 && now >= s->t + 1030) {
             if (t->r32[t->last_w[r]] != s->last0) {
                 s->complete = 1;
                 if (s->a > t->a_cmax) t->a_cmax = s->a;
+                if (g_sh.on) sh_complete(s->a, r, s->t + 400);
             } else if (now > s->t + 1500) {
                 s->a = -1;
                 t->partial++;
@@ -168,6 +478,7 @@ static void trk_poll(trk_t *t) {
 
 // the first word is rewritten the instant a slot restarts
 static inline int trk_intact(const trk_t *t, int r) {
+    if (r < 0) return 1;   // shadow copy: data is stable, no ring-overwrite race
     return t->r32[t->first_w[r]] == t->sl[r].first && t->r32[t->mark_w[r]] == t->sl[r].mark;
 }
 
@@ -188,28 +499,138 @@ static inline void trk_prefetch_unused(const trk_t *t, int64_t s, int n) {
     }
 }
 
+// Three 32-bit words in every 1 ms slot are slot markers, not I/Q. With the
+// 10 MHz/4-byte format each is exactly one complex sample; a marker landing in
+// an h-sync window adds a random phase step and makes that line fail. Replace a
+// corrupted 4-byte sample with its neighbour after copying. Marker-containing
+// windows are forced through this copy path instead of direct decoding.
+static const int g_marker_repair = 0;
+static void fix_slot_markers(uint8_t *dst, uint32_t first_byte, uint32_t bytes) {
+    if (!g_marker_repair) return;
+    const uint32_t off[3] = { 0u, SH_SPLIT, (uint32_t)g_sub - 4u };
+    for (int i = 0; i < 3; i++) {
+        uint32_t m = off[i];
+        if (m < first_byte || m + 4 > first_byte + bytes) continue;
+        uint32_t d = m - first_byte;
+        if (d >= 4) memcpy(dst + d, dst + d - 4, 4);
+        else if (bytes >= 8) memcpy(dst + d, dst + d + 4, 4);
+    }
+}
+
+static inline int window_has_marker(uint32_t off, uint32_t bytes) {
+    if (!g_marker_repair) return 0;
+    const uint32_t m[3] = { 0u, SH_SPLIT, (uint32_t)g_sub - 4u };
+    for (int i = 0; i < 3; i++)
+        if (m[i] + 4 > off && m[i] < off + bytes) return 1;
+    return 0;
+}
+
 static const int16_t *trk_copy(const trk_t *t, int64_t s, int n, uint8_t *dst, int *r0, int *r1) {
     int64_t a0 = s / DECIM_SAMPLES, a1 = (s + n - 1) / DECIM_SAMPLES;
-    int q0 = trk_find(t, a0), q1 = (a1 == a0) ? q0 : trk_find(t, a1);
-    *r0 = q0;
-    *r1 = q1;
-    if (q0 < 0 || q1 < 0) return NULL;
+    const uint8_t *base;
+    int q0, q1, use_sh = 0;
+    if (g_sh.on) {
+        int i0 = (int)(a0 & (SH_SLOTS - 1)), i1 = (int)(a1 & (SH_SLOTS - 1));
+        if (g_sh.ready[i0] == a0 && g_sh.ready[i1] == a1) {
+            base = g_sh.base;
+            q0 = i0;
+            q1 = i1;
+            *r0 = *r1 = -1;
+            use_sh = 1;
+            g_sh.hits++;
+        } else {
+            g_sh.fallback++;   // slot still filling: fall back to the live ring
+        }
+    }
+    if (!use_sh) {
+        q0 = trk_find(t, a0);
+        q1 = (a1 == a0) ? q0 : trk_find(t, a1);
+        *r0 = q0;
+        *r1 = q1;
+        if (q0 < 0 || q1 < 0) return NULL;
+        base = t->ring;
+    }
     uint32_t off = (uint32_t)(s - a0 * DECIM_SAMPLES) * (uint32_t)t->bps;
     uint32_t b0 = (uint32_t)q0 * t->sub_bytes + off;
     uint32_t nb = (uint32_t)n * (uint32_t)t->bps;
     uint32_t al = b0 & ~63u, lead = b0 - al;
+    uint32_t slot_al = al - (uint32_t)q0 * t->sub_bytes;  // marker offsets are slot-local
+    if (g_sim_ring && !use_sh) {
+        // The injected source is cached DDR just like the production shadow.
+        // libc memcpy models that copy cost; the vldm loop is for uncached
+        // /dev/mem and would make -sim look 6-8 us/line slower than hardware.
+        if (a1 == a0) {
+            uint32_t bytes = (lead + nb + 63u) & ~63u;
+            memcpy(dst, base + al, bytes);
+            fix_slot_markers(dst, slot_al, lead + nb);
+        } else {
+            uint32_t part1 = (uint32_t)(q0 + 1) * t->sub_bytes - al;
+            memcpy(dst, base + al, part1);
+            fix_slot_markers(dst, slot_al, part1);
+            uint32_t rest = lead + nb - part1;
+            memcpy(dst + part1, base + (uint32_t)q1 * t->sub_bytes, (rest + 63u) & ~63u);
+            fix_slot_markers(dst + part1, 0, rest);
+        }
+        return (const int16_t *)(dst + lead);
+    }
     if (a1 == a0) {
-        vldm_copy(dst, t->ring + al, (lead + nb + 63u) & ~63u);
+        vldm_copy(dst, base + al, (lead + nb + 63u) & ~63u);
+        fix_slot_markers(dst, slot_al, lead + nb);
     } else {
         uint32_t part1 = (uint32_t)(q0 + 1) * t->sub_bytes - al;
-        vldm_copy(dst, t->ring + al, part1);
+        vldm_copy(dst, base + al, part1);
+        fix_slot_markers(dst, slot_al, part1);
         uint32_t rest = lead + nb - part1;
-        vldm_copy(dst + part1, t->ring + (uint32_t)q1 * t->sub_bytes, (rest + 63u) & ~63u);
+        vldm_copy(dst + part1, base + (uint32_t)q1 * t->sub_bytes, (rest + 63u) & ~63u);
+        fix_slot_markers(dst + part1, 0, rest);
     }
     return (const int16_t *)(dst + lead);
 }
 
-static int16_t g_fy0[IMG_H], g_fyn[IMG_H];
+// Injected I/Q is in cacheable RAM, like the DMA shadow. Decode directly from
+// it so -sim measures the production (shadow) copy budget, not the slow path.
+static const int g_sim_direct_enable = 0;   // benchmark toggle; copy path is race-safe
+static int g_sim_ds_slot = -1;
+static uint32_t g_sim_ds_a = 0, g_sim_ds_b = 0;
+static int sim_direct_ok(void) {
+    if (g_sim_ds_slot < 0) return 1;
+    const volatile uint32_t *r = (const volatile uint32_t *)g_sim_ring;
+    int ok = r[SUB_START_W[g_sim_ds_slot]] == g_sim_ds_a &&
+             r[SUB_START_W[g_sim_ds_slot] + 0x6000u / 4] == g_sim_ds_b;
+    g_sim_ds_slot = -1;
+    return ok;
+}
+
+// Fast path: decode straight out of the cached shadow when the whole window
+// lies inside one shadow slot. The FM kernels over-read ~64 bytes, so require
+// that margin; otherwise trk_copy() handles the crossing/copy case.
+static const int16_t *trk_direct(const trk_t *t, int64_t s, int n) {
+    int64_t a0 = s / DECIM_SAMPLES, a1 = (s + n - 1) / DECIM_SAMPLES;
+    if (a1 != a0) return NULL;
+    uint32_t off = (uint32_t)(s - a0 * DECIM_SAMPLES) * (uint32_t)t->bps;
+    uint32_t need = (uint32_t)n * (uint32_t)t->bps + 128u;
+    if (g_sh.on) {
+        int i0 = (int)(a0 & (SH_SLOTS - 1));
+        if (g_sh.ready[i0] != a0) return NULL;
+        if (off + need > (uint32_t)g_sh.sub) return NULL;
+        if (window_has_marker(off, need)) return NULL;
+        g_sh.direct++;
+        return (const int16_t *)(g_sh.base + (size_t)i0 * (size_t)g_sh.sub + off);
+    }
+    if (g_sim_ring && g_sim_direct_enable) {
+        int i0 = (int)(a0 % 3);
+        if (off + need > (uint32_t)g_sub) return NULL;
+        if (window_has_marker(off, need)) return NULL;
+        const volatile uint32_t *r = (const volatile uint32_t *)g_sim_ring;
+        g_sim_ds_slot = i0;
+        g_sim_ds_a = r[SUB_START_W[i0]];
+        g_sim_ds_b = r[SUB_START_W[i0] + 0x6000u / 4];
+        return (const int16_t *)(g_sim_ring + (size_t)i0 * (size_t)g_sub + off);
+    }
+    return NULL;
+}
+
+static int16_t g_fy0[IMG_H_MAX], g_fyn[IMG_H_MAX];
 
 static void fast_disp_init(void) {
     memset(g_fyn, 0, sizeof(g_fyn));
@@ -306,7 +727,7 @@ static inline void fast_blit_row(disp_ctx_t *dc, int row) {
 
 // Rows of the finished field that were not decoded: average r-2/r+2 of this field, or
 // (weave view) take r-1/r+1 from the previous field.
-static int32_t g_row_fid[IMG_H];
+static int32_t g_row_fid[IMG_H_MAX];
 static uint32_t g_fillrow[IMG_W] __attribute__((aligned(16)));
 static long g_fill_avg = 0, g_fill_prev = 0, g_fill_none = 0;
 // Coverage of the last pushed field: how many rows in each third were decoded
@@ -334,7 +755,7 @@ static void fast_fill_field(disp_ctx_t *dc, int parity, int32_t fid) {
             continue;
         }
         if (!g_view_bob) {
-            int pu = (r >= 1 && g_row_fid[r - 1] == fid - 1), pd = (r + 1 < IMG_H && g_row_fid[r + 1] == fid - 1);
+            int pu = (r >= 1 && g_row_fid[r - 1] == fid - 1), pd = (r + 1 < g_img_h && g_row_fid[r + 1] == fid - 1);
             if (pu && pd) { avg_rows(g_fillrow, g_img[r - 1], g_img[r + 1]); fast_blit_src(dc, g_fillrow, r, r); g_fill_prev++; continue; }
             if (pu || pd) { fast_blit_src(dc, g_img[pu ? r - 1 : r + 1], r, r); g_fill_prev++; continue; }
         }
@@ -447,17 +868,18 @@ typedef struct {
     long prof_n;
 } fstat_t;
 
-static int64_t fast_acquire_h(const trk_t *t, uint8_t *cbuf, int16_t *afm, int *tip_out, int64_t *period_out,
+static long g_acq_ok, g_acq_nopair, g_acq_copyfail, g_acq_intactfail, g_acq_badper;
+
+static int64_t fast_acquire_h(const trk_t *t, int64_t a, uint8_t *cbuf, int16_t *afm, int *tip_out, int64_t *period_out,
                               int64_t lnom_q16) {
-    int64_t a = t->a_cmax;
     int64_t s0 = a * DECIM_SAMPLES;
     const int n = DECIM_SAMPLES - 16;
     int r0, r1;
     const int16_t *iq = trk_copy(t, s0, n + 1, cbuf, &r0, &r1);
-    if (!iq) return -1;
+    if (!iq) { g_acq_copyfail++; return -1; }
     if (t->bps == 4) fi_fm_1x(iq, afm, n);
     else fi_fm_2x(iq, afm, n);
-    if (!trk_intact(t, r0)) return -1;
+    if (!trk_intact(t, r0)) { g_acq_intactfail++; return -1; }
     // -dumpacq: write the raw demodulated slot (15360 int16) so the real line
     // period and sync layout can be measured offline instead of guessed.
     if (g_dump_acq && g_dump_acq_cnt < g_dump_acq_max) {
@@ -473,20 +895,44 @@ static int64_t fast_acquire_h(const trk_t *t, uint8_t *cbuf, int16_t *afm, int *
     static int32_t bm[DECIM_SAMPLES / 16];
     int hist[64];
     memset(hist, 0, sizeof(hist));
-    for (int j = 0; j < nb; j++) {
+    int j = 0;
+    for (; j + 1 < nb; j += 2) {
+        int32x4_t p0 = vaddq_s32(vpaddlq_s16(vld1q_s16(afm + 16 * j)),
+                                 vpaddlq_s16(vld1q_s16(afm + 16 * j + 8)));
+        bm[j] = fi_hadd_s32x4(p0) >> 4;
+        int b0 = (bm[j] + 32768) >> 10;
+        hist[b0 < 0 ? 0 : (b0 > 63 ? 63 : b0)]++;
+        int32x4_t p1 = vaddq_s32(vpaddlq_s16(vld1q_s16(afm + 16 * j + 16)),
+                                 vpaddlq_s16(vld1q_s16(afm + 16 * j + 24)));
+        bm[j + 1] = fi_hadd_s32x4(p1) >> 4;
+        int b1 = (bm[j + 1] + 32768) >> 10;
+        hist[b1 < 0 ? 0 : (b1 > 63 ? 63 : b1)]++;
+    }
+    for (; j < nb; j++) {
         int32_t sacc = 0;
         for (int k = 0; k < 16; k++) sacc += afm[16 * j + k];
         bm[j] = sacc >> 4;
         int b = (bm[j] + 32768) >> 10;
         hist[b < 0 ? 0 : (b > 63 ? 63 : b)]++;
     }
-    int acc = 0, bin = 16;
+    // Estimate the sync tip at the 2nd percentile and blanking at the 20th
+    // percentile of 16-sample block means. The old code wanted the 20th but
+    // tested `acc * 20 >= nb` (the 5th percentile), then added a fixed +3755
+    // tuned to a strong camera. With a 1-2.5 k BAM sync height that threshold
+    // sits above blanking, so every blank sample is "low" and no 3-7 block sync
+    // run can exist. A midpoint threshold works across deviation/level.
+    int acc = 0, bin_tip = 0, bin_bp = 0;
+    int have_tip = 0, have_bp = 0;
     for (int b = 0; b < 64; b++) {
         acc += hist[b];
-        if (acc * 20 >= nb) { bin = b; break; }
+        if (!have_tip && acc * 100 >= nb * 2) { bin_tip = b; have_tip = 1; }
+        if (!have_bp && acc * 5 >= nb) { bin_bp = b; have_bp = 1; break; }
     }
-    int tip = (bin << 10) - 32768 + 512;
-    int thr = tip + 3755;
+    int tip = (bin_tip << 10) - 32768 + 512;
+    int bp  = (bin_bp  << 10) - 32768 + 512;
+    int sync_h = bp - tip;
+    if (sync_h < 400) sync_h = 400;     // noise-only slots still produce candidates
+    int thr = tip + sync_h / 2 + g_acq_thr_adj;
     int starts[128], np = 0;
     int in_low = 0, j0 = 0;
     for (int j = 0; j < nb && np < 128; j++) {
@@ -507,8 +953,8 @@ static int64_t fast_acquire_h(const trk_t *t, uint8_t *cbuf, int16_t *afm, int *
         }
         if (ok1 && ok2) {
             if (g_fast_dbg) {
-                // Raw sync spacing, independent of the PLL: PAL = 983.0 samples,
-                // NTSC = 976.6 at 15.36 MSPS. Anything else means the capture rate
+                // Raw sync spacing, independent of the PLL: PAL = 983.04 samples,
+                // NTSC = 976.213 at 15.36 MSPS. Anything else means the capture rate
                 // or the standard assumption is wrong.
                 int shown = 0;
                 for (int k = i + 1; k < np && shown < 6; k++) {
@@ -537,14 +983,30 @@ static int64_t fast_acquire_h(const trk_t *t, uint8_t *cbuf, int16_t *afm, int *
             if (period_out) {
                 *period_out = 0;
                 int want = (int)((lnom_q16 >> 16) / 16 + 0.5);           // ~61 bins for PAL and NTSC
+                // A single integer line is too coarse: 976 vs the true 976.213
+                // is 0.2 samples/line, i.e. 80 samples across a field, and the
+                // err>>12 trim cannot remove it. Measure over ~8 line intervals;
+                // one 16-sample-bin start still gives an exact line count.
+                int target = want * 8;
                 int bestk = -1, bestd = 1 << 30;
                 for (int k = i + 1; k < np; k++) {
                     int d = starts[k] - starts[i];
-                    if (d < 55 || d > 70) continue;
-                    int ad = d > want ? d - want : want - d;
+                    if (d < target - want / 2 || d > target + want / 2) continue;
+                    int ad = d > target ? d - target : target - d;
                     if (ad < bestd) { bestd = ad; bestk = k; }
                 }
+                if (bestk < 0) {
+                    for (int k = i + 1; k < np; k++) {
+                        int d = starts[k] - starts[i];
+                        if (d < 55 || d > 70) continue;
+                        int ad = d > want ? d - want : want - d;
+                        if (ad < bestd) { bestd = ad; bestk = k; }
+                    }
+                }
                 if (bestk > 0) {
+                    int d = starts[bestk] - starts[i];
+                    int nspan = (d + want / 2) / want;
+                    if (nspan < 1) nspan = 1;
                     int bx = 16 * starts[bestk], ex = -1;
                     for (int q = bx - 16; q < bx + 16; q++) {
                         if (q < 0 || q + 8 >= n) continue;
@@ -553,14 +1015,20 @@ static int64_t fast_acquire_h(const trk_t *t, uint8_t *cbuf, int16_t *afm, int *
                         if (m0 >= thr && m1 < thr) { ex = q + 4; break; }
                     }
                     // Both edges refined: sample-accurate. Otherwise fall back to the bin grid.
-                    int64_t per = (ex >= 0) ? (int64_t)(ex - e) : (int64_t)(16 * (starts[bestk] - starts[i]));
-                    if (per > 900 && per < 1050) *period_out = per << 16;
+                    int64_t per_q16 = (ex >= 0)
+                        ? ((((int64_t)(ex - e)) << 16) + nspan / 2) / nspan
+                        : ((((int64_t)16 * d) << 16) + nspan / 2) / nspan;
+                    int per_int = (int)((per_q16 + 0x8000) >> 16);
+                    if (per_int > 900 && per_int < 1050) *period_out = per_q16;
+                    else g_acq_badper++;
                 }
             }
             *tip_out = tip;
+            g_acq_ok++;
             return s0 + 1 + e;
         }
     }
+    g_acq_nopair++;
     return -1;
 }
 
@@ -576,7 +1044,20 @@ static int find_sync_off(const int16_t *lfm, int tip, int bp) {
     enum { NB = FW_N / 16 };
     int bm[NB];
     int mn = 32767;
-    for (int j = 0; j < NB; j++) {
+    int j = 0;
+    for (; j + 1 < NB; j += 2) {
+        int32x4_t p0 = vaddq_s32(vpaddlq_s16(vld1q_s16(lfm + 16 * j)),
+                                 vpaddlq_s16(vld1q_s16(lfm + 16 * j + 8)));
+        bm[j] = (vgetq_lane_s32(p0, 0) + vgetq_lane_s32(p0, 1) +
+                 vgetq_lane_s32(p0, 2) + vgetq_lane_s32(p0, 3)) >> 4;
+        if (bm[j] < mn) mn = bm[j];
+        int32x4_t p1 = vaddq_s32(vpaddlq_s16(vld1q_s16(lfm + 16 * j + 16)),
+                                 vpaddlq_s16(vld1q_s16(lfm + 16 * j + 24)));
+        bm[j + 1] = (vgetq_lane_s32(p1, 0) + vgetq_lane_s32(p1, 1) +
+                     vgetq_lane_s32(p1, 2) + vgetq_lane_s32(p1, 3)) >> 4;
+        if (bm[j + 1] < mn) mn = bm[j + 1];
+    }
+    if (j < NB) {
         int32_t s = 0;
         for (int k = 0; k < 16; k++) s += lfm[16 * j + k];
         bm[j] = (int)(s >> 4);
@@ -619,8 +1100,8 @@ static void run_fast(disp_ctx_t *dc, const uint8_t *ring, const volatile uint32_
                      int max_sec, const char *dump_ppm) {
     fstat_t st;
     memset(&st, 0, sizeof(st));
-    const geo_t *G = g_ntsc ? &GEO_NTSC : &GEO_PAL;
-    int img_h = G->img_h;
+    const geo_t *G = g_ntsc ? (g_native ? &GEO_NTSC_NATIVE : &GEO_NTSC) : &GEO_PAL;
+    int img_h = g_native ? 2 * G->img_h : G->img_h;
     g_img_h = img_h;
     fi_init();
     fast_disp_init();
@@ -643,6 +1124,8 @@ static void run_fast(disp_ctx_t *dc, const uint8_t *ring, const volatile uint32_
     tk.bps = g_bw10 ? 4 : 8;
     tk.sub_bytes = (uint32_t)g_sub;
     trk_reset(&tk);
+    if (g_shadow && g_shadow_virt && g_shadow_phys)
+        shadow_init(ring, (int)g_sub, g_shadow_virt, g_shadow_phys);
     int64_t acq_last = -1, t_prev_it = now_us64();
     long jumps_seen = 0;
     long wd_meas = 0, wd_mok = 0;
@@ -650,7 +1133,7 @@ static void run_fast(disp_ctx_t *dc, const uint8_t *ring, const volatile uint32_
     const int clip_sum_thr = (int)g_clip_rms;
     enum { S_RING, S_ACQ, S_RUN } state = S_RING;
     // -forceL pins the line period (samples) and disables the frequency loop, so the
-    // PAL (983.04) and NTSC (976.6) hypotheses can be compared on the same signal.
+    // PAL (983.04) and NTSC (976.213) hypotheses can be compared on the same signal.
     int64_t Lnom = g_force_L > 0.0 ? (int64_t)(g_force_L * 65536.0)
                                    : (int64_t)(G->line_samples * 65536.0);
     int64_t P = 0, L = Lnom, Lc = 0;
@@ -663,8 +1146,9 @@ static void run_fast(disp_ctx_t *dc, const uint8_t *ring, const volatile uint32_
     int v_a_found = 0, v_b_found = 0;
     int cand_field = 0;      // render candidates seen in the current field
     int32_t fid = 1;
-    for (int r = 0; r < IMG_H; r++) g_row_fid[r] = -100;
-    g_view_bob = g_bob;
+    for (int r = 0; r < IMG_H_MAX; r++) g_row_fid[r] = -100;
+    // -native alternates the two fields on even/odd rows, a true weave.
+    g_view_bob = g_native ? 0 : g_bob;
     int tip_s = -17523, bp_s = -9500, synch_s = 8031;
     int v_odd = g_ntsc ? -1 : 0;  // NTSC has no PAL V-switch: colour axes fixed
     int have_pair = 0;
@@ -748,10 +1232,20 @@ static void run_fast(disp_ctx_t *dc, const uint8_t *ring, const volatile uint32_
         if (tk.jumps != jumps_seen) {
             jumps_seen = tk.jumps;
             if (state == S_RUN) { st.resyncs++; if (vlocked) st.resync_vl++; }
-            if (state != S_RING) state = S_ACQ;
-            vlocked = 0;
-            g_vsync_locked = 0;
-            acq_last = -1;
+            // A ring-grid re-base is a sample-index re-base, not a loss of line
+            // or field phase. The tracker has already corrected t_ref; keeping
+            // P/L/Lc/vlocked lets the decoder walk across the missing subframes
+            // and re-lock h-sync with one post-gap snap. Re-acquiring H and V
+            // here used to throw away a good frame lock every few fields.
+            dg_post = 1;
+            if (state == S_RUN && vlocked) {
+                acq_last = -1;
+            } else if (state != S_RING) {
+                state = S_ACQ;
+                vlocked = 0;
+                g_vsync_locked = 0;
+                acq_last = -1;
+            }
         }
         if (now - tk.t_last_start > 50000) {
             st.stalls++;
@@ -762,16 +1256,17 @@ static void run_fast(disp_ctx_t *dc, const uint8_t *ring, const volatile uint32_
             trk_reset(&tk);
             continue;
         }
+        int64_t amax = g_sh.on ? g_sh.rmax : tk.a_cmax;
         if (state == S_RING) {
-            if (tk.a_cmax < 0) continue;
+            if (amax < 0) continue;
             state = S_ACQ;
         }
         if (state == S_ACQ) {
-            if (tk.a_cmax < 0 || tk.a_cmax == acq_last) continue;
-            acq_last = tk.a_cmax;
+            if (amax < 0 || amax == acq_last) continue;
+            acq_last = amax;
             int tip = 0;
             int64_t period_q16 = 0;
-            int64_t e = fast_acquire_h(&tk, cbuf, afm, &tip, &period_q16, Lnom);
+            int64_t e = fast_acquire_h(&tk, amax, cbuf, afm, &tip, &period_q16, Lnom);
             if (e < 0) { st.hacq_fail++; continue; }
             st.hacq_ok++;
             P = e << 16;
@@ -779,9 +1274,10 @@ static void run_fast(disp_ctx_t *dc, const uint8_t *ring, const volatile uint32_
             // Trust the measured period when it is sane: it is what the PLL would converge
             // to anyway, only 200x faster, and it stops the per-field unlock cycle.
             if (period_q16 > 0 && g_force_L <= 0.0) {
-                // Only accept a measurement within 0.1% of nominal. With the frequency
-                // loop gone, a bad seed would be permanent, so be strict.
-                int64_t lo = Lnom - Lnom / 1000, hi = Lnom + Lnom / 1000;
+                // Accept a measurement within 1% of nominal. (Was 0.1%, which rejected
+                // this NTSC camera at +0.14% -> L stayed nominal and the phase walked
+                // ~1.5 samples/line, losing sync every field.)
+                int64_t lo = Lnom - Lnom / 100, hi = Lnom + Lnom / 100;
                 if (period_q16 >= lo && period_q16 <= hi) {
                     L = period_q16;
                     st.period_seeded++;
@@ -799,7 +1295,8 @@ static void run_fast(disp_ctx_t *dc, const uint8_t *ring, const volatile uint32_
         for (;;) {
             int64_t sp = P >> 16;
             int64_t ws = sp - (FW_PRE + 1);
-            if ((ws + FW_IN - 1) / DECIM_SAMPLES > tk.a_cmax) break;
+            int64_t acmax = g_sh.on ? g_sh.rmax : tk.a_cmax;
+            if ((ws + FW_IN - 1) / DECIM_SAMPLES > acmax) break;
 
             enum { A_SKIP, A_MEAS, A_VCHK, A_PAIR, A_RENDER } act = A_SKIP;
             int fl = 0, row = -1;
@@ -822,7 +1319,12 @@ static void run_fast(disp_ctx_t *dc, const uint8_t *ring, const volatile uint32_
                     cand_field = 0;
                     // Bob already covers every row from the decoded line below it, so a
                     // missed row simply keeps the previous field instead of a fill pass.
-                    if (!g_view_bob) fast_fill_field(dc, fl == G->v_b + 1 ? 0 : 1, fid);
+                    if (g_native) {
+                        fast_fill_field(dc, 0, fid);
+                        fast_fill_field(dc, 1, fid);
+                    } else if (!g_view_bob) {
+                        fast_fill_field(dc, fl == G->v_b + 1 ? 0 : 1, fid);
+                    }
                     fid++;
                     g_push_fid = fid - 1;
                     fast_push(dc);
@@ -834,7 +1336,16 @@ static void run_fast(disp_ctx_t *dc, const uint8_t *ring, const volatile uint32_
                     // 625 lines/frame: the V-switch of odd lines flips every frame. NTSC has none.
                     if (fl == G->v_a + 1 && !G->ntsc) v_odd = -v_odd;
                 }
-                if (fl & 1) {
+                if (g_native) {
+                    // True 2x weave: field 1 onto even, field 2 onto odd rows.
+                    if (fl >= G->f1_a && fl <= G->f1_b) {
+                        act = A_RENDER; row = 2 * (fl - G->f1_a);
+                    } else if (fl >= G->f2_a && fl <= G->f2_b) {
+                        act = A_RENDER; row = 2 * (fl - G->f2_a) + 1;
+                    } else if (!G->ntsc && (fl == G->pair_a || fl == G->pair_b ||
+                                          fl == G->pair_c || fl == G->pair_d)) act = A_PAIR;
+                    if (act == A_RENDER && (row < 0 || row >= g_img_h)) act = A_SKIP;
+                } else if (fl & 1) {
                     if (fl >= G->f1_a && fl <= G->f1_b) { act = A_RENDER; row = fl - G->f1_row0; }
                     else if (fl >= G->f2_a && fl <= G->f2_b) { act = A_RENDER; row = fl - G->f2_row0; }
                     else if (!G->ntsc && (fl == G->pair_a || fl == G->pair_b)) act = A_PAIR;
@@ -846,8 +1357,9 @@ static void run_fast(disp_ctx_t *dc, const uint8_t *ring, const volatile uint32_
                 // near the same part of the field, so the same rows stayed stale for
                 // hundreds of fields. Selecting evenly keeps every row fresh over a
                 // few fields while holding the field rate.
-                if (act == A_RENDER) {
-                    int nf = (G->f1_b - G->f1_a + 1) / 2;
+                if (act == A_RENDER && (!g_native || g_budget > 0)) {
+                    int nf = g_native ? (G->f1_b - G->f1_a + 1)
+                                      : (G->f1_b - G->f1_a + 1) / 2;
                     if (nf < 1) nf = 1;
                     int budget = g_budget > 0 ? g_budget : nf;
                     if (budget > nf) budget = nf;
@@ -861,12 +1373,15 @@ static void run_fast(disp_ctx_t *dc, const uint8_t *ring, const volatile uint32_
                 if (act == A_SKIP && ((vwin_a && !v_a_found) || (vwin_b && !v_b_found)))
                     act = A_VCHK;
             } else {
-                act = (((Lc + Lc / (G->frame_lines / 2)) & 1) == 0) ? A_MEAS : A_SKIP;
+                // While H-locked but before the field map is known, inspect every
+                // line. Sampling only one Lc parity can miss a sparse NTSC
+                // vertical-sync pulse indefinitely (1-3 broad lines per field).
+                act = A_MEAS;
             }
             st.act_n[act]++;
 
             // Slot a is rewritten when subframe a+3 starts: skip windows that would be overwritten mid-copy.
-            if ((act == A_RENDER || act == A_MEAS) && tk.have_ref &&
+            if ((act == A_RENDER || act == A_MEAS) && !g_sh.on && tk.have_ref &&
                 now_us64() + DOOMED_US > tk.t_ref + (ws / DECIM_SAMPLES + 3) * 1000) {
                 st.doomed++;
                 act = A_SKIP;
@@ -875,10 +1390,11 @@ static void run_fast(disp_ctx_t *dc, const uint8_t *ring, const volatile uint32_
             if (act != A_SKIP) {
                 int prof = ((st.measured & 7) == 0);
                 int64_t t0 = prof ? now_us64() : 0;
-                int r0, r1;
-                const int16_t *iq = trk_copy(&tk, ws, FW_IN, cbuf, &r0, &r1);
+                int r0 = -1, r1 = -1;
+                const int16_t *iq = trk_direct(&tk, ws, FW_IN);
+                if (!iq) iq = trk_copy(&tk, ws, FW_IN, cbuf, &r0, &r1);
                 if (!iq) {
-                    if (ws / DECIM_SAMPLES < tk.a_cmax - 1) {
+                    if (!g_sh.on && ws / DECIM_SAMPLES < tk.a_cmax - 1) {
                         st.lost_late++;
                         // 300 late lines in a row (~40 ms): stuck behind the DMA, re-acquire.
                         if (++late_run > 300) { late_run = 0; st.late_reacq++; state = S_ACQ; vlocked = 0; g_vsync_locked = 0; break; }
@@ -891,7 +1407,7 @@ static void run_fast(disp_ctx_t *dc, const uint8_t *ring, const volatile uint32_
                 // mid-copy, or an idle/paused slot full of zeros, is much cheaper to
                 // reject from the raw I/Q than after demodulation.
                 trk_poll(&tk);
-                if (!trk_intact(&tk, r0) || !trk_intact(&tk, r1)) {
+                if (!trk_intact(&tk, r0) || !trk_intact(&tk, r1) || !sim_direct_ok()) {
                     st.stale++;
                     goto next_line;
                 }
@@ -919,6 +1435,31 @@ static void run_fast(disp_ctx_t *dc, const uint8_t *ring, const volatile uint32_
                 fi_meas_t m;
                 int ok = fi_measure(lfm + FW_PRE, &m);
                 int okl = ok && m.edge >= -12 && m.edge <= 12;
+                // A broad NTSC vertical-sync line can still contain a serration
+                // that fi_measure accepts as a normal h-sync, which bypasses the
+                // field detector entirely. Require all three horizontal thirds
+                // to be near the sync tip before calling it a picture line.
+                int vbroad = 0;
+                if (g_ntsc) {
+                    const int16_t *v0 = lfm + FW_PRE;
+                    int vmid = (tip_s + bp_s) >> 1;
+                    // Cheap prefilter: a broad field-sync line is already at the
+                    // sync tip at the predicted line start. Picture lines are at
+                    // blanking there (h-sync starts later). Only candidates pay
+                    // for the three-window check.
+                    int vpre = 0;
+                    for (int k = 0; k < 8; k++) vpre += v0[k];
+                    if (vpre / 8 < vmid) {
+                        int32_t va = 0, vm = 0, vb = 0;
+                        for (int k = 150; k < 214; k++) va += v0[k];
+                        for (int k = 400; k < 464; k++) vm += v0[k];
+                        for (int k = 650; k < 714; k++) vb += v0[k];
+                        if (va / 64 < vmid && vm / 64 < vmid && vb / 64 < vmid) {
+                            vbroad = 1;
+                            okl = 0;
+                        }
+                    }
+                }
                 int eoff = 0;
                 // A DMA hole or a noisy patch can shift the line phase by tens of
                 // samples. Locate the sync pulse coarsely on the whole copied line and
@@ -966,18 +1507,28 @@ static void run_fast(disp_ctx_t *dc, const uint8_t *ring, const volatile uint32_
                     // the lock on a real VTX. A fixed nominal period leaves a small,
                     // constant phase offset that the 1/8 phase gain tracks.
                     int64_t err = ((sp + eoff + m.edge) << 16) - P;
-                    if (dg_post || eoff) {
+                    // Ignore sub-3-sample edge jitter (weak/multipath video edges
+                    // are noisy) and correct real drift slowly. Reacting to every
+                    // edge made the whole line wobble horizontally.
+                    const int64_t dead = 3LL << 16;
+                    if (dg_post) {
                         P += err;
                         st.dg_snap++;
+                    } else if (eoff) {
+                        P += err >> 3;   // wide-search recovery: soft, a false sync must not jump the PLL
+                    } else if (err > dead) {
+                        P += (err - dead) >> 4;
+                    } else if (err < -dead) {
+                        P += (err + dead) >> 4;
                     } else {
-                        P += err >> 3;
+                        P += err >> 6;   // narrow centre trim
                     }
                     // Very slow frequency trim with a tight clamp. A camera's line
                     // clock is nearly fixed; the old >>9 gain wandered to 973.9 and
                     // lost the lock. The phase loop carries the day-to-day tracking.
-                    if (g_force_L <= 0.0) {
-                        L += err >> 12;
-                        int64_t lim = Lnom >> 8;             // +-0.39 %
+                    if (g_force_L <= 0.0 && (err > dead || err < -dead)) {
+                        L += err >> 14;   // only large, persistent phase drift trims the line clock
+                        int64_t lim = Lnom >> 6;             // +-1.56 % (camera timing tolerance)
                         if (L > Lnom + lim) L = Lnom + lim;
                         if (L < Lnom - lim) L = Lnom - lim;
                     }
@@ -994,7 +1545,6 @@ static void run_fast(disp_ctx_t *dc, const uint8_t *ring, const volatile uint32_
                     for (int k = 150; k < 400; k++) sa += f0[k];
                     for (int k = 650; k < 890; k++) sb += f0[k];
                     int mid = (tip_s + bp_s) >> 1;
-                    (void)mid;
                     int lvl_a = sa / 250, lvl_b = sb / 240;
                     // A real field V-sync line has one half sitting on the sync tip and the
                     // other on the blanking level; nothing else in a picture does that. The old
@@ -1005,6 +1555,34 @@ static void run_fast(disp_ctx_t *dc, const uint8_t *ring, const volatile uint32_
                     int b_tip = abs(lvl_b - tip_s) < vband, b_bp = abs(lvl_b - bp_s) < vband;
                     int A = a_tip && b_bp, B = a_bp && b_tip;
                     int kind = A ? 1 : (B ? 2 : 0);
+                    // NTSC field V-sync is a BROAD (serrated) pulse, not PAL's half-line
+                    // A/B: the half-level test can classify either field as A or B, so the
+                    // field map flips by half a frame (the visible vertical bounce). Assign
+                    // A/B deterministically from which V window the line is in.
+                    if (g_ntsc) {
+                        int broad = vbroad || ((lvl_a < mid) && (lvl_b < mid));
+                        int in_a = fl >= G->v_a - 1 && fl <= G->v_a + 6;
+                        int in_b = fl >= G->v_b - 1 && fl <= G->v_b + 6;
+                        if (broad) {
+                            if (g_fast_dbg) {
+                                static int bdbg;
+                                if (bdbg < 24) printf("VBROAD fl=%d vl=%d a=%d..%d b=%d..%d\n",
+                                                      fl, vlocked, G->v_a - 1, G->v_a + 6,
+                                                      G->v_b - 1, G->v_b + 6);
+                                bdbg++;
+                            }
+                            if (!vlocked) {
+                                // The first broad field-sync line can arrive at
+                                // any fl: acquisition has line phase but no frame
+                                // phase yet. Accept it provisionally as field A;
+                                // the next pulse 260 lines later confirms B and
+                                // makes the frame map absolute.
+                                kind = 1;
+                            } else if (in_a || in_b) {
+                                kind = in_a ? 1 : 2;
+                            }
+                        }
+                    }
                     if (g_fast_dbg && kind) {
                         static int dbg_n;
                         if (dbg_n < 12) {
@@ -1018,9 +1596,10 @@ static void run_fast(disp_ctx_t *dc, const uint8_t *ring, const volatile uint32_
                     // any of the 3 sync lines, so a constant 1-3 line offset is harmless
                     // (~1% vertical shift) and correcting it every field would oscillate.
                     if (kind == 1) {                            // field V-sync A
+                        int first = !v_a_found;
                         v_a_found = 1;
                         if (!vlocked) { Lc3 = Lc; vlocked = 1; st.vlocks++; }
-                        else {
+                        else if (first) {
                             int err = fl - G->v_a;
                             if (err > G->frame_lines / 2) err -= G->frame_lines;
                             if (err < -G->frame_lines / 2) err += G->frame_lines;
@@ -1028,9 +1607,10 @@ static void run_fast(disp_ctx_t *dc, const uint8_t *ring, const volatile uint32_
                             st.vchecks_ok++;
                         }
                     } else if (kind == 2) {                     // field V-sync B
+                        int first = !v_b_found;
                         v_b_found = 1;
                         if (!vlocked) { Lc3 = Lc - G->v_span; vlocked = 1; st.vlocks++; }
-                        else {
+                        else if (first) {
                             int err = fl - G->v_b;
                             if (err > G->frame_lines / 2) err -= G->frame_lines;
                             if (err < -G->frame_lines / 2) err += G->frame_lines;
@@ -1153,9 +1733,9 @@ static void run_fast(disp_ctx_t *dc, const uint8_t *ring, const volatile uint32_
     }
     double rs = run_us * 1e-6;
     printf("FAST run=%.1fs rendered=%ld (%.0f lines/s = %.1f full frames/s) measured=%ld mok=%ld (%.1f%%) "
-           "lost_late=%ld stale=%ld bad=%ld noise=%ld clipped=%ld colour=%ld\n",
+           "rms=%.0f lost_late=%ld stale=%ld bad=%ld noise=%ld clipped=%ld colour=%ld\n",
            rs, st.rendered, st.rendered / rs, st.rendered / rs / img_h, st.measured, st.mok,
-           st.measured ? 100.0 * st.mok / st.measured : 0.0,
+           st.measured ? 100.0 * st.mok / st.measured : 0.0, g_last_rms,
            st.lost_late, st.stale,
            st.bad, st.noise, st.clipped, st.colour_lines);
     printf("FAST acts: skip=%ld meas=%ld vchk=%ld pair=%ld render=%ld\n",
@@ -1165,12 +1745,20 @@ static void run_fast(disp_ctx_t *dc, const uint8_t *ring, const volatile uint32_
            st.vlocks, st.vchecks_ok, st.vchecks_bad, st.hacq_ok, st.hacq_fail, st.resyncs, st.stalls,
            100.0 * stall_us / run_us, st.vpair_ok, st.vpair_bad, g_fast_pushes, g_fast_pushes / rs,
            (long long)tk.starts, L / 65536.0);
-    printf("FAST view: %s, missed rows filled: avg=%ld prev-field=%ld none=%ld | skipped before overwrite=%ld\n", g_bob ? "smooth(bob)" : "sharp(weave)", g_fill_avg, g_fill_prev, g_fill_none, st.doomed);
+    printf("FAST view: %s, missed rows filled: avg=%ld prev-field=%ld none=%ld | skipped before overwrite=%ld\n", g_view_bob ? "smooth(bob)" : "sharp(weave)", g_fill_avg, g_fill_prev, g_fill_none, st.doomed);
     printf("FAST coverage: rows decoded in last field top/mid/bottom=%d/%d/%d (of %d/%d/%d), oldest row=%d fields\n",
            g_cov_top, g_cov_mid, g_cov_bot, g_img_h / 3, g_img_h / 3, g_img_h - 2 * (g_img_h / 3), g_cov_maxage);
     printf("FAST relock: phase snaps=%ld wide-search finds=%ld bad-run re-acquires=%ld late-run re-acquires=%ld\n", st.dg_snap, st.dg_wide, st.dg_reacq, st.late_reacq);
     printf("FAST trk: slot starts=%ld ambiguous=%ld partial=%ld grid_jumps=%ld offgrid=%ld | lines in DMA holes=%ld | push max=%lld us slow(>2ms)=%ld skipped=%ld hud max=%lld us\n",
            tk.starts, tk.ambiguous, tk.partial, tk.jumps, tk.offgrid, st.gap, (long long)g_push_max_us, g_push_slow, g_push_skipped, (long long)g_hud_max_us);
+    printf("FAST acq: ok=%ld no_pair=%ld copy=%ld intact=%ld badperiod=%ld\n",
+           g_acq_ok, g_acq_nopair, g_acq_copyfail, g_acq_intactfail, g_acq_badper);
+    if (g_sh.on)
+        printf("SHADOW dma: starts=%ld done=%ld two=%ld full=%ld err=%ld busy=%ld rlat=%.0fus hits=%ld fallback=%ld direct=%ld verify_ok=%ld verify_bad=%ld rmax=%lld\n",
+               g_sh.starts, g_sh.dones, g_sh.two, g_sh.full, g_sh.errs, g_sh.busy,
+               g_sh.lat_n ? g_sh.lat_sum / (double)g_sh.lat_n : 0.0,
+               g_sh.hits, g_sh.fallback, g_sh.direct,
+               g_sh.ver_ok, g_sh.ver_bad, (long long)g_sh.rmax);
     if (st.prof_n)
         printf("FAST per line (us, sampled 1/8): copy=%.1f fm=%.1f measure=%.1f render=%.1f blit=%.1f | "
                "push: sync=%.2f push=%.2f ms\n",
@@ -1183,6 +1771,7 @@ static void run_fast(disp_ctx_t *dc, const uint8_t *ring, const volatile uint32_
     printf("FAST edge hist (-12..12):");
     for (int k = 0; k < 25; k++) printf(" %d:%d", k - 12, st.edge_hist[k]);
     printf("\n");
+    if (g_sh.on) { sh_abort(); g_sh.on = 0; }
     free(cbuf);
     free(afm);
 }

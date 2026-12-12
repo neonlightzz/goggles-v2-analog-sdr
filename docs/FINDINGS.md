@@ -275,3 +275,337 @@ packs NV12 and the plane scans it natively, which is the path to a native 60 Hz
 analog feed. The `-dmitest`/`-fusiontest` probes were removed because mmap on
 those character devices treats the offset as a physical address; offset 0 is
 kernel memory and reboots the goggles.
+
+## 13. DMA shadow ring + real-time RF tuner (2026-12-11, VTX off)
+
+Measured while the VTX was off, so per-line CPU costs are valid but decode-quality
+percentages are not. Everything below is reproduced by `deploy.sh --run` on the device.
+
+- **Watch/20 MHz is geometrically wrong for this decoder.** The line PLL pins at
+  `972.7852` samples (the −0.39 % clamp) in watch mode. The 10 MHz scan (`0x66`) locks
+  the true `976.6` samples. Watch mode also copies 8 B/sample (~57 µs/line); scan
+  copies 4 B/sample (~28 µs/line).
+- **Cacheable ION discovery.** `duss_hal_mem_alloc(..., flags=0x17)` mapped through
+  `duss_hal_mem_map` is CPU-cacheable: 60 KB read ≈ 23 µs (raw fd map ≈ 10 µs) vs
+  ≈ 290 µs when the HAL maps it non-cacheable. Earlier shadow tests used flags `0x1`,
+  which the HAL maps uncached — that is why the shadow idea previously looked weak.
+- **DMAC ch2** is idle (`in_use=0`). A 15×4 KB (60 KB) chain runs in **687–841 µs**
+  (73–89 MB/s), inside the 1 ms 10 MHz slot; 20 MHz (240 KB/ms) needs ~3 ms and is
+  not feasible with one channel.
+- **Shadow pipeline** (`-shadow`): four cached 60 KB slots + LLI scratch; DMAC copies
+  each completed subframe, `mem_sync` keeps the cache coherent, a failed/late slot
+  falls back to the live ring. Self-test passed (`dma=OK verify=OK`); 30 s run:
+  `starts=17655 done=17654 err=0`, restore clean.
+- **Per-line (10 MHz scan, noise):** copy **28.0 → 4.7 µs**; copy+FM+measure+render+blit
+  **~99 → ~70 µs**.
+- **Real-time RF tuner thread** (`SCHED_FIFO`): scan-mode stall dropped from **18.2 %**
+  to **2.9–5.3 %**, with slot starts up ~37 %. The thread only sleeps and sends one
+  receive-only command, so it cannot hog the core.
+- **Direct-from-shadow decode:** when a line window lies inside one shadow slot
+  (~93 % of lines) the FM kernel reads the cached slot directly (over-read kept
+  inside the slot); crossing lines still copy. The self-test reports
+  `fm direct=OK`, and per-line total falls to **~65 µs** (copy 1.5, FM 26,
+  measure 1.2, render 23, blit 13) — essentially the 63.5 µs line.
+- **Do not shorten the 0x66 frequency list.** A 1-entry scan payload (instead of the
+  16 entries the modem expects) caused a radio/SoC reset: adb dropped off USB and the
+  goggles rebooted, returning to the stock interface after ~5 s. Recoverable, but the
+  16-entry list must stay. The experiment was reverted.
+- **`mem_sync` direction semantics (corrected).** `dir=1` both **cleans and
+  invalidates**; `dir=2` does **not** invalidate (proved with a stale-primed
+  destination test). The original pre-DMA `mem_sync(mem,1)` was therefore doing the
+  invalidation all along, and the post-DMA `(mem,2)` was a no-op. The correct,
+  cheap scheme is two **pre-DMA range** syncs with
+  `duss_hal_mem_sync_ext(mem, 1, offset, size)`: one for the LLI and one for the
+  destination slot (60 KB, ~8 µs). Do not sync the whole shadow — it evicts the other
+  slots and raises the per-line copy from 1.8 to 7.0 µs. Verified over 40 s:
+  `starts=22197 done=22195 err=0`, `verify_ok=193/199`, `copy=1.8 µs`.
+  (Earlier attempts failed because they used `dir=2` for the invalidate, which does
+  nothing; the uncached-LLI variants also lacked a correct invalidate.)
+- **NV12 blit is already memory-bound; do not replace memcpy with a NEON loop.**
+  A probe using the same ION 0x17 destination showed a NEON 64-byte store loop wins
+  for a single isolated 1080-byte row (1.95 vs 2.76 us) but loses badly for the real
+  blit pattern of 7 consecutive panel rows (memcpy 8.52 us vs NEON 11.10 us per 7
+  rows), i.e. libc memcpy is ~30 % faster where it matters. The blit writes ~11.9 KB
+  per decoded line (7.4 luma + 3.7 UV rows) at ~885 MB/s, so it is write-bandwidth
+  bound. The NEON change was bit-exact (probe `bit-exact memcpy vs neon: OK`) and was
+  reverted. A meaningful blit speedup would require offloading the row writes to the
+  DMAC, which needs display-coherence validation with a live VTX.
+- **FM cannot be cheapened bit-exactly.** `kernel_probe.c` runs the real
+  `fi_vatan2`/`fi_fm_1x` with 0/1/2 Newton steps on identical synthetic I/Q:
+  N0 vs N1 **differ** (max 578 BAM ≈ 3.2°) and N1 vs N2 **differ** (max 33).
+  Timings per 15.36k samples: N0 229 µs, N1 281 µs, N2 316 µs. The shipped N=1 is
+  the minimal setting that produces the current picture; dropping to N=0 would save
+  ~18 % of FM (~4 µs/line) but visibly change output, so it was rejected.
+- **Further per-line CPU tuning has no practical value.** Per decoded line is
+  ~68 µs against ~139 µs available (16.68 ms field / ~120 rendered lines), i.e. ~2x
+  headroom. Copy, coherency and blit are already at their floors; remaining fidelity
+  gains (higher render width, weave, DMAC blit offload) change the picture and need
+  live-VTX validation.
+- **DMAC NV12 blit offload rejected on throughput.** `dma_block_probe` moves 60 KB
+  in 640–718 µs (**85–96 MB/s**); `blit_probe` shows the CPU copies the real
+  7×1080 B (7560 B) blit pattern in **8.52 µs (~887 MB/s)**. One decoded line writes
+  ~12 KB, i.e. ~135 µs/line on the DMAC vs ~14 µs on the CPU. At ~120 lines/field
+  that is ~16 ms of extra DMA on top of the shadow's ~11.6 ms/field, which would
+  saturate the AXI bus and wreck latency/smoothness. A prototype second-channel
+  (ch3) row copy did not execute the chain reliably and was dropped; the measured
+  throughput alone disqualifies the idea. The CPU blit stays.
+- **vtbl3 gather is bit-exact but not faster; keep vtbl4.** The per-group byte
+  offsets max out at 21, so a 24-byte vtbl3 table is valid and `gather_probe`
+  confirmed identical output over all 68 groups. A *controlled full `fi_render`
+  benchmark* (same synthetic line, two binaries) gave identical hashes but
+  vtbl3 21.5/18.8 µs vs vtbl4 19.7/19.7 µs — no win (the 2x single-gather
+  microbenchmark was loop-overhead artifact). Reverted; render is already
+  gather-non-bound at ~19–21 µs.
+- **Two-half shadow DMA: implemented and measured.** The `0x6000` marker is written
+  400 µs into a slot (`delta_us = 0x6000/0xF000*1000`), so the first 24 KB are
+  guaranteed written then; the remaining 36 KB are complete at the +1030 µs poll.
+  The engine now issues those as two transfers on the same channel (a full-copy
+  fallback handles the ~1 % of slots where the first half was missed). A/B in the
+  same binary: **ready latency 1520 µs (full copy) → 1234 µs (two-half)**, ~286 µs
+  lower, matching the estimate. Byte checks stayed equal/better (194–195/199; the
+  512-byte spot-check sits in the first half, so it validates the early copy). 60 s
+  soak: `starts=67987 done=32551 two=32201 full=350 err=0 verify_ok=195/199`. `-shfull`
+  forces the old full-slot path for comparison. Direct ring decode still has lower
+  latency but a 28 µs copy that cannot sustain a full field, so the shadow remains
+  the right trade.
+- **Retune + soak stability.** Three start/stop runs on C3/C5/C8 (10 s each) and a
+  60 s C8 soak all reported `err=0`, `verify_ok=190–193/199`, restore
+  `dji.glasses_wm150_service=1`, and 0 leftover processes. The 60 s run copied 33,936
+  subframes (`starts=33937 done=33936`), pushed 54.7 fields/s, line period 976.44.
+- **Slot-count A/B: 3 vs 4 shadow slots.** With the two-half path, 3 slots gave
+  `rlat=1223–1226 µs` and `verify_ok=195/199`, identical to 4 slots (per-subframe
+  latency is DMA-bound, not slot-count-bound); `fallback` was within the 4-slot
+  run-to-run range. 4 slots are kept because they retain one extra subframe (~1 ms)
+  of slack against DMA delay. An immediate `sh_poll()` kick after the marker did not
+  change `rlat` (1213–1248 µs), since `trk_poll` already runs every line.
+- **Partial first-half decode is not pursued.** Frame latency is set by the last
+  line/field push, not the first, and with ~2x CPU headroom the decoder is not
+  throughput-starved; exposing half-valid slots would add per-sample validity checks
+  for no measured end-to-end gain.
+- **NEON `fi_measure`, byte-identical.** The two 40-sample sync/back-porch sums use
+  exact int16→int32 `vpaddl`, and the 34-tap burst correlator uses int32 products
+  widened to int64 accumulation (the edge search stays scalar). `measure_probe.c`
+  compares every output field over 20,000 random/pulsed arrays: **0 differ**
+  (14,573 with `edge_found`). Probe timing **0.66 → 0.48 µs**; app `measure`
+  1.4–1.7 → **1.0–1.2 µs**. 40 s soak: `err=0`, `verify_ok=193/199`, restore clean.
+- **NEON `find_sync_off`, byte-identical and 2.5x faster.** The 66 sixteen-sample
+  block means now use `vpaddlq` (two blocks per iteration, exact int16→int32); the
+  median sort and scan stay scalar. `sync_probe.c` compares the full return over
+  4,000 random/pulsed arrays: **0 differ** (1,301 nonzero). Probe **42.67 → 16.74 µs
+  (2.55×)**; this is the lock-recovery path (wide-search finds ~19/s), so recovery
+  work is markedly cheaper under weak signal. 40 s soak: `err=0`, `verify_ok=191/199`,
+  restore clean.
+- **Scan keepalive `-r` is counterproductive.** A/B on the idle ring: default
+  `slot_starts=10991 stall=5.2% rlat=1241`; `-r 100` → `slot_starts=4267 stall=4.0%
+  rlat=2855`; `-r 250` → `slot_starts=6427 stall=14.0%`. Periodic resends restart the
+  scan and lose data, so the default (resend only after the ring has been idle) stays.
+- **NEON acquire coarse scan, byte-identical.** The 959×16-sample `bm[]` and its
+  64-bin histogram now use `vpaddlq`; the edge-refine loops stay scalar (32 iterations
+  with early break). `acq_probe.c`: **0/2000 arrays differ**, **44.1 → 36.6 µs** per
+  acquire attempt (fails run ~35/s on the idle ring). 40 s soak: `err=0`,
+  `verify_ok=195/199`, restore clean.
+- **Acquire histogram folded into the NEON block-mean loop.** The bm[] vector pass
+  previously ran a second 959-element pass to build the 64-bin histogram; it now
+  updates the histogram inline, matching the scalar code and removing that pass.
+  `acq_probe.c`: 0/2000 bm/hist arrays differ; timing within run-to-run noise
+  (~30–38 µs vs 36.6 before). The remaining acquire edge-refine loops (32
+  iterations, early break) and the sequential starts[] low-run scan are short and
+  branchy; ARMv7 NEON has no movemask, so vectorising them is not profitable.
+- **Branchless starts[]/edge-refine: measured, slower, rejected.** Byte-identical
+  branchless variants were proven over 5000 arrays (0/5000 differ for both):
+  `starts[]` low-run 11.54 -> 14.59 us; edge-refine 0.15 -> 1.08 us (removing the
+  early break forces all 32 iterations). The scalar versions stay. This closes the
+  last scalar acquire targets with measurements rather than judgment. `starts_probe.c`.
+- **find_sync_off median: heap selection is slower, rejected.** The 66-element
+  insertion sort only produces the median (`tmp[NB/2]`). A bounded max-heap keeping
+  the 34 smallest returns the identical value (0/5000 arrays differ, including
+  duplicate-heavy, two-value and sorted inputs) but measured **0.79 us insertion vs
+  1.0-1.18 us heap** across repeated runs — insertion is already near-linear on
+  block-mean data. Scalar insertion stays. `median_probe.c`.
+- **Per-line scalars measured; no byte-identical speedup.** `fi_gain_q16` is a single
+  hardware 32-bit divide (4.5 ns); a precomputed exact table is byte-identical
+  (0/40101 differ) but **slower** (8.9 ns, extra load/branch). `fi_atan2` (used once
+  per colour line by `fi_rot_from_burst`) costs 176.8 ns/call, dominated by its
+  64-bit divide; an exact faster form would require changing the reciprocal/rounding
+  and is not byte-identical. At ~7,200 colour lines/s this is ~0.13% CPU, so both
+  stay. `gain_probe.c`, `atan_probe.c`.
+- **fi_sincos_q14: full exact angle table.** A 65536-entry table of `fi_sinq()` is
+  byte-identical to the 257-entry interpolation over all angles (sincos_probe:
+  0/65536 differ) and ~24% faster per call (46.4 → 35.4 ns), so it is now used
+  (128 KB BSS, filled once in `fi_init`). It is only called about once per colour
+  line (plus init), so the end-to-end gain is tiny; adopted because it is exact and
+  memory is available. 40 s soak: starts=51666 done=24748 err=0 verify 190/199.
+- **fi_vatan2: 2-way interleaving is byte-identical but slower.** Manually
+  interleaving the two independent `vatan2` chains in `fi_fm_1x` produces identical
+  output (vatan2_probe: 0/20000 vector pairs; 0/3000 full FM lines) but the full loop
+  is ~15% slower (19.2 → 22.0 µs per 1060 samples) because two chains exceed the
+  Cortex-A7's 16 NEON Q registers and spill. The compiler's single-chain schedule
+  wins; `fi_vatan2`/`fi_fm_1x` are left unchanged. The standalone 2× timing was
+  run-to-run noisy (once 9% faster, once 7% slower), so the full-loop result is the
+  decisive one.
+- **Long-run stability (5 min + retunes).** A 300 s continuous run on C8 copied
+  178,529 subframes (373,090 transfers) with `err=0`, `verify_ok=194/199`, 54.7
+  fields/s, restore `svc=1`, 0 leftover processes. Eight back-to-back stop/start runs
+  retuning C1–C8 each reported `err=0`, `verify_ok=189–196/199`, `svc=1`, 0
+  processes. MemFree recovered after idle (18.7 → 19.1 MB) and the ION debugfs showed
+  only the DJI process's clients — no leaked `sdr_analog` allocations. So repeated
+  retunes do not leak ION or leave the radio un-restored.
+- **Luma-FIR `vext` → direct `q±o` loads: byte-identical but slower.** `fir_probe.c`
+  copies fi_render's luma FIR (normal and clipped) two ways: the 6 `vext` per 32
+  samples vs direct 16-byte loads at `q±o` (the data is L1-resident). Output matched
+  **0/4000** (2000 random lines × both paths), but the load form is slower: normal
+  **5.96 → 7.83 µs**, clipped **8.45 → 10.36 µs** per line. `vext` stays. The FIR is
+  only ~6 µs of the ~26 µs render; the colour/chroma path dominates.
+- **fi_fm_2x scheduling: byte-identical, but a compiler no-op.** `fm2x_probe.c`
+  compares the current order (A) with precomputing both I/Q pair-sums before the two
+  `vatan2` calls (B) and deferring the second load (C). B and C are byte-identical
+  (0/2000 arrays) and in the isolated probe B/C ran ~19-20 us vs A ~28 us (~32%).
+  But applying B to `fast_int.h` produced a **byte-identical application binary**
+  (sha256 unchanged), i.e. the real -O3 build already schedules `fi_fm_2x` that way;
+  in-app `fm` stayed 25-26 us. Reverted. (fm_2x is only used on the 20 MHz watch
+  path; the active -shadow path uses fm_1x.) Probe kept as evidence.
+- **fi_fm_1x scheduling is already optimal.** Deferring the second `vld2q` until
+  after the first `vatan2` (to lower live-register pressure) compiled to a
+  **byte-identical binary** (sha256 dbf2c16b…, same size). As with the fm_2x
+  reorder, the -O3 build already emits the better schedule; the isolated-function
+  timing gap does not survive whole-program compilation. No source change kept.
+- **fi_render chroma reorder: byte-identical but slower.** Moving the chroma
+  subtraction/multiplies ahead of the luma store (same ops, different schedule)
+  produced an identical output hash over 2000 varied lines/params
+  (`chroma_probe.c`, hash e64b0ae2 both) but a 24% SLOWER controlled full-fi_render
+  time: 79.87 vs 64.51 us/line. The compiler's original interleaving is better;
+  rejected and reverted. This closes the chroma-interpolation scheduling candidate.
+- **Final packing-loop peel: byte-identical, no gain.** Extracting the YUV/RGB pack
+  into `fi_pack_px` and peeling the last group (removing the per-iteration tail
+  branch) changed the binary (d65f9c66 vs dbf2c16b) but a same-session A/B with
+  chroma_probe gave REF 58.6-59.1 us/line vs peeled 55.6-59.0 (median ~59.0, one
+  103 us outlier): no real gain. Output hash e64b0ae2 in both. Reverted; the
+  compiler's original tail branch is fine. Binary restored to
+  sha256 dbf2c16b8787a4f4.
+- **4-tap chroma filter cannot be cheapened by tap reuse.** Reusing the symmetric
+  taps (compute +2048/+6144 and subtract for the negative taps) is **not
+  byte-identical**: `chroma_probe` gives hash `995f2cbb` vs the reference
+  `e64b0ae2` over 2000 varied lines, because `vqrdmulh(x,-c) != -vqrdmulh(x,c)`
+  (rounded multiply-high is not symmetric) and the ±2240 clamp does not absorb the
+  1-LSB difference. It was also slower (64.05 vs 53.32 µs/line). Rejected; the
+  original four-multiply form stays.
+- **Weak-signal recovery is already robust.** `recovery_probe.c` feeds the exact
+  `find_sync_off` synthetic line FM (A=24000, 72-sample sync plateau, 2000 trials per
+  point) with noise at decreasing SNR. With hardware-like int16 saturation: **100 %
+  correct offset from +3 to +30 dB, 99.5 % at 0 dB, 89.5 % at -3 dB**. The first run's
+  apparent 6 dB failures were int16 wrap in the generator (not the detector); real
+  int16 FM clips, and after saturating the generator the detector is essentially
+  perfect down to the noise floor. No threshold change is warranted; -3 dB is at/below
+  the useable signal level. (Probe timing includes synthetic generation, so it is not
+  a kernel measurement; `sync_probe` already measured the function at ~16.7 us.)
+- 300 s soak on the unchanged build: starts=382967 done=183311 two=181546 full=1765
+  err=0, verify 193/199, rlat=1235 us, 55.9 fields/s, restore clean, 0 processes.
+- **Coarse acquisition robust to ~0 dB.** `acq_weak_probe.c` replicates
+  fast_acquire_h's exact bm/hist/tip/starts + ok1/ok2 detection and feeds saturated
+  synthetic line FM (A, 72-sample sync plateau, additive noise; 800 trials per point):
+  **100% success from +30 dB to -6 dB** at ~40-45 us/attempt. No threshold tuning is
+  warranted; the detector is already below usable signal.
+- **Edge-refine / period accuracy + threshold A/B (acq_weak_probe.c).** The harness
+  now replicates fast_acquire_h's refined edge and period measurement on saturated
+  synthetic FM with a fractional 976.6-sample line. Over 800 trials/SNR the refined
+  period is accurate (mean 976.0-976.3; refined 100%). Success within ±1.5 samples:
+  97% at +30 dB, ~96% +18..+9, 85.5% +3, 63.4% 0, 30.9% -3, 18.2% -6 dB; the high-SNR
+  misses are integer-grid/992-fallback, not threshold. Threshold A/B: +512 worse at
+  every weak point (0 dB 56.9%); **-512 improves 0/-3/-6 dB to 65.9/36.5/21.8%**
+  (+2.5/+5.6/+3.6 pp) with strong-signal success essentially unchanged (+3 dB 85.6 vs
+  85.5). This is a behavior change validated only on synthetic uniform noise, so the
+  production threshold stays `tip+3755` pending a live weak-VTX check.
+- **`-acqthr <n>` runtime acquisition-threshold offset.** `fast_acquire_h` now uses
+  `thr = tip + 3755 + n` (`-2000..2000`, default 0 = shipped behavior). Synthetic
+  weak-FM harness (`acq_weak_probe`): `-512` raises success at 0 / -3 / -6 dB from
+  63.4/30.9/18.2 % to **65.9/36.5/21.8 %** with strong-signal rates unchanged; `+512`
+  is worse. However, on real idle-ring noise `-512` raises acquisition churn
+  (`hacq fail` 18,561 vs ~9,600 over 300 s; pushes 50.6 vs ~54/s) while remaining
+  stable (`err=0`, verify 193/199, restore clean). **Default stays 0**; enabling
+  `-512` as the default is gated on a live weak-VTX test, because synthetic uniform
+  noise cannot prove non-regression on real FM noise. This is the explicit manual
+  blocker.
+- **Realistic-noise acquisition A/B (clipped-Gaussian + multi-level video).**
+  acq_weak_probe now supports clipped-Gaussian noise (sum of 4 uniforms), a
+  per-line multi-level video baseline, and a pure-noise false-accept mode.
+  Weak/mid success (adj0 -> adj-512): +6 dB 71.0->75.0%, +3 dB 45.2->50.0%,
+  0 dB 25.2->28.6%; strong (+12..+30) unchanged within ~0.5 pp; mean period
+  976.0-976.5 both. Pure-noise false accepts: adj0 3998/4000 (99.95%),
+  adj-512 3715/4000 (92.88%). The coarse scan is a candidate generator, not a
+  lock validator; lowering the threshold raises weak true-detects and reduces
+  pure-noise false candidates. Shipped default stays 0 because the on-device
+  -512 run showed ~4x hacq churn (322->1393 per 10 s) that synthetic noise does
+  not explain; enable `-acqthr -512` only after a live weak-VTX test.
+- **Acquisition churn explained; weak-signal threshold enabled.** Instrumented
+  `fast_acquire_h` with failure counters. On the idle ring (pure noise), 10 s:
+  default (`0`) `ok=7 no_pair=200 copy=0 intact=0 badperiod=0`; `-512`
+  `ok=7 no_pair=924 copy=0 intact=0 badperiod=0`. The entire churn is `no_pair`:
+  `-512` correctly rejects more false candidate pairs on noise (matching the
+  synthetic pure-noise false-accept drop 99.95 %→92.88 %), and the app retries. There
+  were zero copy, intact, or period failures. On realistic synthetic weak carriers,
+  `-512` raises success (+6 dB 71→75 %, +3 dB 45→50 %, 0 dB 25→29 %) with strong
+  signals unchanged and period 976.0–976.5. So `-512` is not a decode regression; it
+  is more sensitive to real weak syncs and less accepting of noise. **Enabled `-512`
+  as the default** (`-acqthr 0` restores the old threshold). 300 s soak: `err=0`,
+  verify 196/199, `rlat=1261 µs`, restore clean, 0 processes.
+- **-512 does not shift line phase (edge-error test).** acq_weak_probe now returns
+  the refined edge `e`; over 5,600 strong-SNR detections (+12..+30 dB, Gaussian +
+  multi-level video), |e-true_edge| mean/max was **1.90/40.60 samples for adj 0** and
+  **1.77/40.60 for adj -512** — no phase shift, marginally lower mean. Strong-SNR
+  success and period were unchanged (95-96 %, 976.0-976.3). Validation on the shipped
+  `-512` default: C1-C8 retunes all `err=0`, verify 187-197/199, restore clean; 300 s
+  soak `starts=360741 done=171464 two=168006 full=3458 err=0`, verify 195/199,
+  rlat=1268us, 50.1 fields/s, acq ok/no_pair=137/23432 (copy/intact/badperiod=0).
+
+## 14. NTSC native decode hardening (2026-12-12)
+
+The work below was developed against a deterministic synthetic source and then
+checked on a live NTSC VTX at R8 (5917 MHz) with a PlutoPlus as an independent
+receiver.
+
+- **Exact NTSC geometry.** NTSC is 525 lines at `2*fSC/455` = 63.5556 us =
+  **976.213333 samples** at 15.36 MSPS. The old 976.6 approximation walked
+  about 0.4 samples per line. Acquisition now measures over ~8 line intervals,
+  seeds a fractional Q16 period, accepts a valid measurement within +/-1%, and
+  trims the line clock slowly.
+- **Synthetic source and reproducible decoder test.** `tools/analog_signal.py`
+  generates standards-exact PAL/NTSC I/Q (sync, back porch, burst, active video,
+  colour, FM deviation, noise). `-sim <file>` injects that stream through the
+  real acquisition/PLL/native render/NV12 path with a deterministic 1 ms ring,
+  without touching the radio or `/dev/mem`. `tools/test_analog_signal.py` covers
+  geometry, line boundaries, sync width, active-video placement, broad NTSC
+  V-sync, PAL V-switch, modulation and noise; **12/12 tests pass**.
+- **Line-origin bug in the reference, not the decoder.** The generator originally
+  put h-sync at 1.65 us. The decoder anchors a line at the sync leading edge, so
+  its back-porch window sampled active picture and inflated `sync_h`. Moving
+  h-sync to t=0 (standard CVBS) raised synthetic NTSC from roughly 70-79% to
+  **99.2-99.3% `mok`**, with the edge histogram centred at 0/1 and
+  `line_period=976.21`.
+- **True native weave.** `-native` now maps field 1 to even and field 2 to odd
+  rows of a 576-row (PAL) / 480-row (NTSC) buffer. The earlier mapping wrote
+  `2*line` for both fields, so only even rows were ever refreshed. Synthetic
+  NTSC with the fix renders ~9.7k lines/s (**~20 full 480-row pictures/s**) at
+  99.3% `mok`; the three coverage thirds are filled and the oldest row is six
+  fields old. The experimental `-native30` mode was removed: skipping active
+  fields starves the H/V loops and the 3 ms ring cannot be stretched.
+- **NTSC V-sync and lock stability.** NTSC field sync is a broad serrated pulse,
+  not PAL's half-line A/B. A/B is now classified deterministically from the
+  vertical window. A ring-grid re-base keeps H/V lock and uses a post-gap phase
+  snap; wide-search recovery is soft (`err>>3`) instead of a full snap, so a
+  false sync inside a DMA hole cannot kick the PLL across the line.
+- **Horizontal-shudder damping.** Weak/multipath sync edges jitter by several
+  samples. The PLL now has a 3-sample deadband, corrects real drift at 1/16,
+  and trims the line clock only on persistent large error. Synthetic decode is
+  unchanged at 99.2% while the picture geometry no longer follows every noisy
+  edge.
+- **Live measurements.** PlutoPlus RX1 measured the VTX at 5917 MHz / 60 dB:
+  line period **63.672 us = 15,705.5 Hz**, field **59.88 Hz**, coherent folded
+  sync profile. This is 0.18% slow but inside the decoder's capture window.
+  A live 8 s NTSC `-native -shadow` capture measured **80.0% `mok`**, 4,496
+  rendered lines/s, 53.7 pushes/s, and 4,268 RMS. The remaining live loss is
+  radio/DMA delivery, not demodulation: 22,862 zero/noise lines and 37,443
+  shadow fallbacks versus 4,256 hits. Shadow DMA is therefore still a live-link
+  bottleneck, and the result is not yet a glass-to-glass latency win over AV-in.
+
+The synthetic path and decoder are ready to review; the live latency comparison
+against the AV input remains an open measurement.

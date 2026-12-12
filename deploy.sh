@@ -43,8 +43,8 @@ rstatus() {
 }
 
 push_all() {
-    "$ADB" push -q sdr_analog_live /tmp/sdr_analog_live || return 1
-    "$ADB" push -q run_analog.sh /tmp/run_analog.sh || return 1
+    "$ADB" push sdr_analog_live /tmp/sdr_analog_live || return 1
+    "$ADB" push run_analog.sh /tmp/run_analog.sh || return 1
     # adb push does not preserve the mode; without this the launcher refuses to start.
     "$ADB" shell "chmod 755 /tmp/sdr_analog_live /tmp/run_analog.sh" || return 1
     local h
