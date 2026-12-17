@@ -609,3 +609,23 @@ receiver.
 
 The synthetic path and decoder are ready to review; the live latency comparison
 against the AV input remains an open measurement.
+
+## 15. Full-band scan, RGBA plane fix, `trk_poll` jitter fix, and `-steady` complete-frame mode (2026-12-17)
+
+Tested live on a 25 mW PAL progressive (288p) FPV VTX (Boscam A1, 5865 MHz, carrier ~1 MHz low at 5864 MHz), 100% RAM-only:
+
+- **47 of 48 standard 5.8 GHz analog FPV channels reachable.** Passive Watch Mode (`0x09/0x41`) streamed fresh 30.72 MSPS subframes across all of `L1–L8`, `R1–R8`, `A1–A8`, `B1–B8`, `F1–F8`, and `E1–E7` (5270–5924 MHz). Only `E8` (5945 MHz) is above the RFIC tuning limit.
+- **Dual-antenna RX Chain 1 confirmed live (`0xFADD0780`).** Simultaneous capture confirmed Chain 0 (`0xFAD76780`, `rPAL=0.988`) and Chain 1 (`0xFADD0780`, `rPAL=0.985`) both stream live PAL FM video in lockstep (and pause together during the 3–4 ms TDMA holes). Exposed via `-chain 0|1`.
+- **Zero-IF DC notch offset (`-1 MHz`).** Tuning dead-center (`5864 MHz`) swept dark-gray video across baseband `0 Hz`, causing false orange-red contours from the RFIC DC-offset notch. Tuning `1 MHz` low (`5863 MHz`, `CFO ≈ +1.3 MHz`) eliminated the contours cleanly and pushed line lock to `97.2%`.
+- **RGBA (`0x4e2c`) invisibility regression fixed.** PR #2 enabled `blend_cfg[0]=1; blend_cfg[8]=1;` with `glb_alpha=0` for NV12 visibility, which made the RGBA plane 100% transparent (display stuck on DJI logo with no HUD). Keeping `blend_cfg[0]=0; blend_cfg[8]=0;` when `yuv_mode == 0` restores opaque RGBA + HUD with zero `DISPSRVE` errors.
+- **ION flags A/B (`0x17` cached vs `0x01` uncached).**
+  - On NV12 (`-yuv`), `flags=0x01` was accepted by the plane (`blit=8.0 us/line`, `push=0.67 ms`, `sync=0.01 ms`), but random horizontal dashes in the black border persisted in NV12 mode.
+  - On full-screen RGBA (`1080×810`), cached `flags=0x17` with `row_store_pf` measured **`21.8 us/line`** vs **`40.4 us/line`** uncached (`0x01`, 1.85× slower).
+- **`trk_poll` `±40 us` jitter bug fixed.** With full-screen RGBA blits pushing `trk_poll` gaps near 100–150 us, the old `±40 us` / `gap < 150` window discarded **35.2%** of radio slot starts as `ambiguous` (`2,915 / 8,279`), triggering 37 late-run re-acquires in 10 s. Widening to `gap < 300 us` nearest-grid + `±160 us` plus a mid-line `trk_poll` before blit cut `ambiguous` to **1.4–1.6%**, raising full-screen `1080×810` RGBA from `1,633` to **`4,910–4,993 lines/s` (`96.3%` lock, `50 FPS`, `0` relocks)**.
+- **Per-line black clamp & PAL even/odd burst tracking.** Passing smoothed `bp_s` instead of noisy per-line `m.bp` into `lp.black` removed ±35-level horizontal brightness stripes. Decoding both even and odd PAL lines requires `v_line = (fl & 1) ? v_odd : -v_odd` (while NTSC keeps fixed `v_line = v_odd = -1`) and tracking `bref = babs + BAM_135 * v_line`.
+- **Optional cached `/dev/sdrring` (`-kmod`) + 512 B `PLD` prefetch.** When an optional read-only cached ring module is loaded, zero-copy cached reads cut 20 MHz `copy` from `62.7 → 1.8–2.2 us/line`, and 512 B `PLD` + 8× `asum` stride brought `fi_fm_2x` to `~35–37 us/line`. When `/dev/sdrring` is absent, `-kmod` falls back cleanly to `/dev/mem` (or `-shadow`).
+- **Complete-frame `-steady` reconstructor (PAL 288p / NTSC 240p):**
+  - Decouples real-time line decode (`blit=0.3 us/line`, `~68–72 us/line` total) from complete-frame `1080×810` quarter-pixel H+V bilinear RGBA rendering (`~13.8 ms` once every 2 fields = `~25 FPS` PAL / `~30 FPS` NTSC, `~29 ms` latency).
+  - **RF squelch (`-squelch 450` default in live `-steady`, auto-disabled in `-sim`):** during Watch Mode idle/pause slots, signal amplitude drops to `rms = 70..370` vs `~4,955` live video; demodulating those slots produced noisy horizontal bands. Squelching `< 450` dropped `snow` lines `479 → 5` and `syncbad` `3,305 → 34`.
+  - Combined with `P/Lc` fast-forward across the render pass (`vlocks=1`, `0` relocks), locked burst PLL (`th_d=0`), same-field PAL 1H BGRA chroma averaging, 3-channel RGB 1+2-row streak killer, feathered hole seams, and a `768 KB` L2 cache eviction read pass before `disp_push`.
+  - **Honest ceiling:** Still scenes render cleanly at full `1080×810` RGBA with zero streaks or dashes, but because ~half of live Watch Mode slots either pause (3–4 ms DSP TDMA holes) or dip below squelch, moving video remains fundamentally limited by the locked radio DSP. See [`LIMITATIONS.md`](../LIMITATIONS.md).

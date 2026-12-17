@@ -211,12 +211,13 @@ Please keep these if you change the code:
 
 ## Known limitations and ideas
 
-- **Live delivery gaps.** The synthetic source sustains ~99% line decode, but the latest live NTSC run decoded 80% of measured lines. Radio pauses and DMA-shadow fallbacks still leave missing rows, visible mainly during motion.
-  - The biggest remaining win is reliable live delivery into the shadow ring. `-yuv` already removes the RGBA conversion; the display plane still has fixed 1440x810 geometry and does not scale smaller buffers.
-- **Unmeasured glass-to-glass latency.** Decode and push costs are measured, but a side-by-side optical latency comparison against the AV input has not been done.
-- **Raceband shortcuts.** `-c` covers R1–R8; use `-f <MHz>` for an explicit frequency within the radio's tuning range.
-- **Weak signals.** Weak-signal behaviour could be better.
-- **Single core.** The radio's DSPs are locked by TrustZone, and Linux sees only one CPU core, so all the work runs on that core.
+See **[`LIMITATIONS.md`](LIMITATIONS.md)** for the full hardware breakdown (why the 3–4 ms DSP TDMA pauses happen, why Goggles V2's TrustZone-locked CEVA DSP differs from Goggles 3's Sparrow2/Tinkerglass mod, CPU/display ceilings, and where contributors can help).
+
+Key summary:
+- **Radio TDMA pauses (~3–4 ms holes every 15–25 ms).** Both RX antenna chains pause in lockstep during the locked DSP's digital TDMA schedule, dropping ~47–62 analog lines per pause and causing horizontal tearing bands on fast motion.
+- **Single core & locked DSP.** Linux sees only one Cortex-A7 core (`~1.2 GHz`, no `cpufreq`), the display plane has fixed `1440×810` geometry with no hardware scaler, and `duss_hal_mem_sync` fails (`ion_custom_sync -1`) on firmware `01.00.0606`.
+- **Practical reality:** Still/bench scenes look clean (especially in `-steady`), making this a solid zero-hardware POC, but for fast FPV flying an external analog VRX into GV2's native AV-IN jack remains much smoother and lower latency.
+- **Raceband shortcuts.** `-c` covers R1–R8; use `-f <MHz>` for any frequency in `5270–5924 MHz` (47 of 48 standard FPV channels; only E8 5945 MHz is out of range). If dark tones show red/orange contours from the Zero-IF DC notch, try tuning `-1 MHz` below center.
 
 ## Contributing
 
@@ -236,8 +237,10 @@ Tips that saved a lot of time:
 | File | What it is |
 |---|---|
 | `sdr_analog_live.c` | Main program: radio control, ring access, screen output, HUD, joystick, and the burst decoder |
-| `fast_mode.c` | Fast mode: ring tracker, line and frame lock, line decoding and drawing |
-| `fast_int.h` | Pure-integer NEON kernels: FM demodulator, line measurement, PAL to RGB |
+| `fast_mode.c` | Fast mode: ring tracker, line and frame lock, line decoding, `-steady` reconstructor, and drawing |
+| `fast_int.h` | Pure-integer NEON kernels: FM demodulator, line measurement, PAL/NTSC to RGB/NV12 |
+| `LIMITATIONS.md` | Honest hardware limits (3–4 ms DSP TDMA holes, TZASC vs Goggles 3, CPU/VOP ceilings) |
+| `docs/FINDINGS.md` | Measured engineering log from all hardware & decoder experiments |
 | `run_analog.sh` | Safe launcher with automatic cleanup |
 | `docs/SHADOW_RING.md` | DMA shadow-ring design, measured copy costs, cacheable-ION finding |
 | `tools/analog_signal.py` | Standards-exact PAL/NTSC synthetic I/Q generator |
