@@ -14,6 +14,13 @@ The goggles' internal radio runs DJI's proprietary digital TDMA schedule inside 
 - **Why digital Vista looks spotless while analog tears:** Digital Air Units/Vista are synchronized to this exact TDMA schedule — they burst compressed H.264 packets during the 15 ms RX window and stop during the 3–4 ms TX/turnaround slot, so the hardware video decoder outputs complete 60/120 FPS frames. An analog VTX broadcasts scanlines continuously with no packets or retries, so every 3–4 ms pause drops **~47–62 consecutive TV lines** (~130–170 LCD pixels tall on the 810p panel).
 - **Idle-slot amplitude drops:** During pauses/idle windows, ring I/Q amplitude drops from `rms ~4,500–5,500` down to `rms ~70–370`. Without RF squelch (`-squelch 450` in `-steady`), the FM demodulator decodes that idle static straight onto the screen as noisy horizontal bands.
 - **Dual-chain check:** Both RX antenna rings (`0xFAD76780` and `0xFADD0780`) pause in **exact lockstep**, so the second antenna cannot fill the 3–4 ms holes (though it can help with multipath/clipping diversity).
+- **Exhaustive `gp150_01.00.0606` passive RX audit:** All 26 `DUSS 0x09/*` handlers in `dji_hg_wm150` (33 `hdvt_send_cmd_to_cp` calls), all 61 `AP_CP_CMD` (`0x06..0x42`) handlers and 64 `HLC → L1C` (`X1643`) signals in `RTA7` (`wm150_gls`), plus `wm170_gls` (O3 mode) were audited and every reachable passive RX mode was live-tested on hardware:
+  - `0x09/0x41` Watch Mode (`Tag 0x0A=1`, `sig 0x51`): hardcodes `20 MHz` (`mov r0, #4` @ `0x10043674`, ignoring `Tag 0x04`); `823.6 sub/s` with `3–4 ms` `MGAP`/`CELL_SEARCH` pauses and AGC drops to `rms 5..370`.
+  - `0x09/0x41` Rob Inform (`Tag 0x10=1`, `sig 0x57`): hardcodes `20 MHz` (`0x100435bc`); `838.8 sub/s` with the same `4.0 ms` DSP pauses and `85.5%` slots `< 450` RMS.
+  - `0x09/0x41` Camp Freq (`Tag 0x11`, `sig 0x59`) & `0x09/0x47` Phy Check (`sig 0x53`): tune/trigger within IDLE's 1.5 s scan (with 4 ms gaps) + 1.5 s sleep cycle.
+  - `0x09/0x66` Racing Scan (`sig 0x52`): supports `10 MHz` (`bw = 3`, 15.36 MSPS) and `20 MHz`, but runs the same ~3–4 ms DSP pauses plus ~2.1 s timeout.
+  - `0x09/0x31` Scan Freq Req (`AP_CP_CMD 0x1C` → `sig 0x18`, fixed-channel RX with HLC state `6` and `10/20 MHz` BW): **explicitly gated out on Goggles V2** at `0x1004cad4` (`cmp r0, #1; bne 0x1004cc4c`), because Goggles V2 maps to `r4[1] == 2` (`0x10035494`), not `1`.
+  - **Conclusion:** No stock, passive RX-only command on Goggles V2 disables the `X1643` DSP's `CELL_SEARCH`/`MGAP` pauses.
 
 **Impact:** On still or slow-moving scenes, `-steady` hides holes cleanly. On fast FPV motion, missing ~47-line bands inevitably lag by 1–2 fields (20–40 ms) behind the rest of the frame, producing visible horizontal tearing/blocks.
 

@@ -629,3 +629,18 @@ Tested live on a 25 mW PAL progressive (288p) FPV VTX (Boscam A1, 5865 MHz, carr
   - **RF squelch (`-squelch 450` default in live `-steady`, auto-disabled in `-sim`):** during Watch Mode idle/pause slots, signal amplitude drops to `rms = 70..370` vs `~4,955` live video; demodulating those slots produced noisy horizontal bands. Squelching `< 450` dropped `snow` lines `479 → 5` and `syncbad` `3,305 → 34`.
   - Combined with `P/Lc` fast-forward across the render pass (`vlocks=1`, `0` relocks), locked burst PLL (`th_d=0`), same-field PAL 1H BGRA chroma averaging, 3-channel RGB 1+2-row streak killer, feathered hole seams, and a `768 KB` L2 cache eviction read pass before `disp_push`.
   - **Honest ceiling:** Still scenes render cleanly at full `1080×810` RGBA with zero streaks or dashes, but because ~half of live Watch Mode slots either pause (3–4 ms DSP TDMA holes) or dip below squelch, moving video remains fundamentally limited by the locked radio DSP. See [`LIMITATIONS.md`](../LIMITATIONS.md).
+
+## 16. Exhaustive `gp150_01.00.0606` passive RX command audit (2026-12-17)
+
+Audited the full stock `gp150_01.00.0606` radio control stack (`dji_hg_wm150`, `RTA7` `cp_02_RTOS_10420000.bin`, `X1643` `cp_06_X164_13000000.bin`, and `wm170_gls` `cp_01_RTOS_10020000.bin`) to determine whether any stock passive RX-only command can eliminate the 3–4 ms DMA pauses or enable 10 MHz continuous RX:
+
+- **Complete command map:** Enumerated all 26 `DUSS 0x09/*` handlers in `dji_hg_wm150` (table @ `0x41a74`, stride `12 B`; 33 calls to `hdvt_send_cmd_to_cp` @ `0x24b54`), all 61 `AP_CP_CMD` (`0x06..0x42`) switch cases in `RTA7` (`0x10051efc`), and all 64 `HLC → L1C` (`X1643`) signals (`bl 0x1005c114`).
+- **Why Watch Mode (`0x09/0x41`, `Tag 0x0A=1`) ignores `Tag 0x04` (10 MHz):** In `0x10043600` (`sig 0x51`), `RTA7` hardcodes `mov r0, #4; strb r0, [r5, #0x19]` (20 MHz) at `0x10043674`. Inside `SET_VT_CONFIG_INFO` (`0x10050ff0`), `Tag 0x04` is only applied on the UAV branch (`r4[1] == 0` at `0x100519c4`).
+- **Why Watch Mode pauses for 3–4 ms:** Watch Mode leaves normal `X1643` `CELL_SEARCH`/`MGAP` (`DEBUG MGAP AGC`, `P_HLC_L1C_CELL_SEARCH_REQ`) measurement gaps active; `wm170_gls` (O3) uses the same `MGAP` engine (`[setting]mgap_pattern_type`, `DEBUG MGAP AGC`).
+- **Why `DUSS 0x09/0x31` (`hg_hdvt_sdr_scan_freq_req` → `AP_CP_CMD 0x1C` → `0x1004ca68` → `sig 0x18`) does not work on Goggles V2:** Although `0x1004ca68` sets HLC state `6` (disabling 8 periodic HLC tasks), stops MAC TX (`0x10036610(mac, 4, 0)`), and sends fixed-channel RX `sig 0x18` with selectable `20 MHz` (`4`) or `10 MHz` (`3`) BW, it checks `ldrb r0, [r4, #1]; cmp r0, #1; bne 0x1004cc4c` at `0x1004cad0`. From `0x10035494`, Goggles V2 (`hw_role = 2/5`) has **`r4[1] == 2`**, so `0x09/0x31` exits immediately as a no-op on hardware.
+- **Live RAM-only hardware verification (Boscam A1, `5865 MHz`, `freq_idx = 2679`):**
+  - `0x09/0x41` Watch Mode (`Tag 0x0A=1`, `sig 0x51`): `823.6 sub/s`, `142` gaps (`3.5–6 ms`) + `14` (`>6 ms`) in 2.5 s, `max_dt = 13.6 ms`, `66.6%` slots `< 450` RMS (dips to `5..370`).
+  - `0x09/0x41` Rob Inform (`Tag 0x10=1`, `sig 0x57`, goggles-only): `838.8 sub/s`, `130` gaps (`3.5–6 ms`) in 2.5 s, `max_dt = 8.5 ms`, `85.5%` slots `< 450` RMS, hardcodes `20 MHz` (`0x100435bc`).
+  - `0x09/0x41` Camp Freq (`Tag 0x11`, `sig 0x59`) & `0x09/0x47` Phy Check (`sig 0x53`): peak RMS `4,920` / `4,907` during scan windows, but remain in IDLE's alternating 1.5 s scan (`~30` gaps/0.5 s) + 1.5 s sleep (`sub=0` only every 3 ms).
+  - `0x09/0x31` (`20 MHz` and `10 MHz`): confirmed no-op (ring remains in stock IDLE pattern).
+- **Verdict:** Exhaustively confirms no stock, passive RX-only command on Goggles V2 can disable the locked `X1643` DSP's 3–4 ms RX pauses.
