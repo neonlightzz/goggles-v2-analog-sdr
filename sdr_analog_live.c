@@ -23,10 +23,14 @@
 #include <arm_neon.h>
 #include <sys/system_properties.h>
 
-// The I/Q ring starts at 0xFAD76780; mmap needs the page that contains it.
+// The I/Q ring starts at 0xFAD76780 (chain 0) and 0xFADD0780 (chain 1).
 #define RING_MAP_PHYS    0xFAD76000ULL
-#define RING_MAP_LEN     0x5B000
+#define RING_MAP_LEN     0xB5000
 #define RING_OFF         0x780
+#define KMOD_MAP_LEN     0xB5000u
+#define KMOD_RING_A      0x780u
+#define KMOD_RING_B      0x5A780u
+#define KMOD_IOC_INV(len) (0x53520000u | ((len) / 64u))
 #define SUB_SIZE_20      0x1E000
 #define SUB_SIZE_10      0xF000
 #define DECIM_SAMPLES    15360
@@ -102,8 +106,13 @@ static volatile int g_chan_idx = 7;
 static volatile int g_color_mode = 1;
 static int g_bob = 1;
 static int g_native = 0;   // -native: every field line into a 2x weave (full vertical res)
+static int g_prog288 = 0;  // -prog / -288p: progressive single-field rows (288 PAL / 240 NTSC)
+static int g_steady = 0;   // -steady: complete-frame reconstructor (~25 FPS PAL / ~30 FPS NTSC)
+static int g_small_win = 0; // -small: 540x405 1:1 centered window; -full: 1080x810
+static int g_squelch = -1; // -squelch <rms>: RF squelch threshold (-1 = auto)
 static int g_yuv_out = 0;        // -yuv: write NV12 to the display plane
 static int g_no_sync = 0;        // -nosync: skip the (always failing) ion cache ioctl
+static uint32_t g_ion_flags = 0x17; // -ionuncached: allocate uncached ION (0x01)
 static int g_nv21 = 0;           // -nv21: write V,U instead of U,V
 static uint8_t *g_yplane = NULL;  // non-NULL in YUV mode; HUD writes luma here
 static volatile int g_retune_now = 1;
@@ -158,6 +167,15 @@ static double g_disp_period_ms = 40.0;
 // Requires the 10 MHz scan path (watch mode only offers 20 MHz). See docs.
 static int      g_shadow = 0;
 static int      g_sh_split = 1;   // -shfull: force full-slot copies (latency A/B)
+static int            g_kmod_want = 1;
+static int            g_kmod_fd = -1;
+static const uint8_t *g_kmod_map = NULL;
+static const uint8_t *g_kmod_ring = NULL;
+static uint32_t       g_kmod_off = KMOD_RING_A;
+static int            g_kmod_chain = 0;
+static const char    *g_kmod_dev = "/dev/sdrring";
+static long           g_kmod_inv_cnt = 0;
+static long           g_kmod_direct = 0;
 static int      g_acq_thr_adj = 0;    // acquisition threshold. Live TinyWhoop test
                                      // (R8, 3 m, 25 mW, NTSC): 0 gave mok 60.2%/3192
                                      // lines/s vs -512 17.7%/253 in native+shadow.
@@ -746,6 +764,24 @@ static int find_nearest_valid_row(int sy) {
     return sy;
 }
 
+static void save_fb_ppm(const char *path, const uint32_t *fb) {
+    FILE *f = fopen(path, "wb");
+    if (!f) return;
+    fprintf(f, "P6\n%d %d\n255\n", VIEW_W, VIEW_H);
+    uint8_t line[VIEW_W * 3];
+    for (int y = 0; y < VIEW_H; y++) {
+        const uint32_t *src = fb + (size_t)y * FB_W + VIEW_X0;
+        for (int x = 0; x < VIEW_W; x++) {
+            uint32_t p = src[x];
+            line[x * 3 + 0] = (uint8_t)((p >> 16) & 0xFF);
+            line[x * 3 + 1] = (uint8_t)((p >> 8) & 0xFF);
+            line[x * 3 + 2] = (uint8_t)(p & 0xFF);
+        }
+        fwrite(line, 1, (size_t)VIEW_W * 3, f);
+    }
+    fclose(f);
+}
+
 static void save_preview_ppm(const char *path) {
     FILE *f = fopen(path, "wb");
     if (!f) return;
@@ -849,7 +885,9 @@ static void buf_blank(void *base) {
         memset(base, 16, (size_t)FB_W * FB_H);
         memset((uint8_t *)base + (size_t)FB_W * FB_H, 128, (size_t)FB_W * FB_H / 2);
     } else {
-        memset(base, 0, (size_t)FB_W * FB_H * 4);
+        uint32_t *p32 = (uint32_t *)base;
+        size_t n32 = (size_t)FB_W * FB_H;
+        for (size_t i = 0; i < n32; i++) p32[i] = 0xFF000000u;
     }
 }
 
@@ -868,8 +906,10 @@ static void fb_clear_window(disp_ctx_t *dc) {
                        128, VIEW_W);
         }
     } else if (dc->fb) {
-        for (int y = 0; y < FB_H; y++)
-            memset(dc->fb + (size_t)y * FB_W + VIEW_X0, 0, VIEW_W * 4);
+        for (int y = 0; y < FB_H; y++) {
+            uint32_t *rowp = dc->fb + (size_t)y * FB_W + VIEW_X0;
+            for (int x = 0; x < VIEW_W; x++) rowp[x] = 0xFF000000u;
+        }
     }
 }
 
@@ -1622,10 +1662,19 @@ static void usage(const char *a0) {
         "  -p <file.ppm> save the last picture on exit\n"
         "  -bw           start in black and white\n"
         "  -sharp        weave both half-frames instead of bob\n"
+        "  -bob          smooth bob view (default)\n"
+        "  -prog / -288p progressive full-field decode (288 PAL / 240 NTSC rows)\n"
+        "  -steady       complete-frame SteadyView reconstructor (~25 PAL / ~30 NTSC fps,\n"
+        "                H+V bilinear RGBA, RGB streak killer, PAL 1H chroma, RF squelch)\n"
+        "  -small / -full 540x405 1:1 window vs 1080x810 full height\n"
+        "  -squelch <n>  RF RMS squelch threshold (default: 450 in live -steady, 5 else)\n"
+        "  -kmod <dev>   use optional cached /dev/sdrring device if loaded (-nokmod disables)\n"
+        "  -chain 0|1    select RX antenna ring (0 = 0xFAD76780, 1 = 0xFADD0780)\n"
         "  -native       decode EVERY field line into a 2x weave (576/480 rows);\n"
         "                field 1 even / field 2 odd, full vertical resolution\n"
         "  -yuv          NV12 display plane (less blit bandwidth, -F implied)\n"
         "  -nosync       skip duss_hal_mem_sync (it fails; test for stale frames)\n"
+        "  -ionuncached  allocate ION display buffer uncached (flags=0x01)\n"
         "  -nv21         swap U/V in the NV12 blit (test red/blue order)\n"
         "  -Fdbg         print statistics every second\n"
         "  -hb <path>    liveness beacon file (default /tmp/sdr_analog.hb)\n"
@@ -1716,25 +1765,69 @@ int main(int argc, char **argv) {
             g_watch = 0;     // watch mode is fixed at 20 MHz; use scan 0x66
         } else if (strcmp(a, "-shfull") == 0) {
             g_sh_split = 0;  // A/B: one full-slot copy instead of two halves
+        } else if (strcmp(a, "-nokmod") == 0) {
+            g_kmod_want = 0;
+        } else if (strcmp(a, "-kmod") == 0 && i + 1 < argc) {
+            g_kmod_want = 1;
+            g_kmod_dev = argv[++i];
+        } else if (strcmp(a, "-chain") == 0 && i + 1 < argc) {
+            if (!arg_int(argv[++i], 0, 1, &v)) { fprintf(stderr, "-chain: 0 or 1\n"); return 64; }
+            g_kmod_chain = v;
+            g_kmod_off = v ? KMOD_RING_B : KMOD_RING_A;
         } else if (strcmp(a, "-acqthr") == 0 && i + 1 < argc) {
             if (!arg_int(argv[++i], -2000, 2000, &v)) { fprintf(stderr, "-acqthr: -2000..2000\n"); return 64; }
             g_acq_thr_adj = v;
         } else if (strcmp(a, "-budget") == 0 && i + 1 < argc) {
-            if (!arg_int(argv[++i], 0, 240, &v)) { fprintf(stderr, "-budget: 0..240 lines/field\n"); return 64; }
+            if (!arg_int(argv[++i], 0, 288, &v)) { fprintf(stderr, "-budget: 0..288 lines/field\n"); return 64; }
             g_budget = v;
+        } else if (strcmp(a, "-squelch") == 0 && i + 1 < argc) {
+            if (!arg_int(argv[++i], 0, 10000, &v)) { fprintf(stderr, "-squelch: 0..10000\n"); return 64; }
+            g_squelch = v;
         } else if (strcmp(a, "-Fdbg") == 0) {
             g_fast_dbg = 1;
         } else if (strcmp(a, "-sharp") == 0) {
             g_bob = 0;
+            g_prog288 = 0;
+            g_steady = 0;
+        } else if (strcmp(a, "-bob") == 0) {
+            g_bob = 1;
+            g_prog288 = 0;
+            g_steady = 0;
+            g_native = 0;
+        } else if (strcmp(a, "-prog") == 0 || strcmp(a, "-288p") == 0) {
+            g_prog288 = 1;
+            g_steady = 0;
+            g_bob = 0;
+            g_native = 0;
+            g_fast = 1;
+        } else if (strcmp(a, "-steady") == 0) {
+            g_steady = 1;
+            g_prog288 = 1;
+            g_bob = 0;
+            g_native = 0;
+            g_small_win = 0;
+            g_yuv_out = 0;
+            g_no_sync = 1;
+            g_fast = 1;
+        } else if (strcmp(a, "-small") == 0) {
+            g_small_win = 1;
+        } else if (strcmp(a, "-full") == 0) {
+            g_small_win = 0;
         } else if (strcmp(a, "-native") == 0) {
             g_native = 1;
+            g_prog288 = 0;
+            g_steady = 0;
             g_bob = 0;       // true weave: field 1 onto even rows, field 2 onto odd
             g_fast = 1;
         } else if (strcmp(a, "-yuv") == 0) {
             g_yuv_out = 1;
+            g_steady = 0;
             g_fast = 1;
             // Double-buffering is opt-in: it caused a ~5 Hz pulse on this panel.
         } else if (strcmp(a, "-nosync") == 0) {
+            g_no_sync = 1;
+        } else if (strcmp(a, "-ionuncached") == 0) {
+            g_ion_flags = 0x01;
             g_no_sync = 1;
         } else if (strcmp(a, "-nv21") == 0) {
             g_nv21 = 1;
@@ -1855,8 +1948,25 @@ int main(int argc, char **argv) {
             close(mem_fd);
             return 1;
         }
-        ring = ring_map + RING_OFF;
+        ring = ring_map + g_kmod_off;
         ring32 = (const volatile uint32_t *)ring;
+        if (g_kmod_want && !g_shadow) {
+            g_kmod_fd = open(g_kmod_dev, O_RDONLY);
+            if (g_kmod_fd >= 0) {
+                const uint8_t *km = mmap(NULL, KMOD_MAP_LEN, PROT_READ, MAP_SHARED, g_kmod_fd, 0);
+                if (km != MAP_FAILED) {
+                    g_kmod_map = km;
+                    g_kmod_ring = km + g_kmod_off;
+                    printf("KMOD cached ring active: %s (chain %d, phys 0x%X)\n",
+                           g_kmod_dev, g_kmod_chain, (unsigned)(RING_MAP_PHYS + g_kmod_off));
+                    fflush(stdout);
+                } else {
+                    perror("mmap sdrring");
+                    close(g_kmod_fd);
+                    g_kmod_fd = -1;
+                }
+            }
+        }
     }
 
     if (g_copbench) {
@@ -1938,10 +2048,13 @@ int main(int argc, char **argv) {
         fprintf(stderr, "hal_reg_cb failed\n");
         return 3;
     }
+    const int yuv_mode = g_yuv_out && g_fast;
     uint8_t blend_cfg[24];
     memset(blend_cfg, 0, sizeof(blend_cfg));
-    blend_cfg[0] = 1;                     // is_enable
-    blend_cfg[8] = 1;                     // blending_alg
+    if (yuv_mode) {
+        blend_cfg[0] = 1;                     // is_enable (needed for NV12 plane visibility)
+        blend_cfg[8] = 1;                     // blending_alg
+    }
     blend_cfg[9] = (uint8_t)dc.plane_id;  // order
     *(uint32_t *)(blend_cfg + 16) = 0x23f;
     if (hal_blend(disp_handle, dc.plane_id, blend_cfg) != 0) {
@@ -1949,12 +2062,11 @@ int main(int argc, char **argv) {
         return 3;
     }
 
-    const int yuv_mode = g_yuv_out && g_fast;
     // Allocate the full RGBA-sized ION block even for NV12: the display import
     // was only proven with that size, and 4.66 MB is what the RGBA path used.
     const uint32_t fb_bytes = (uint32_t)FB_W * FB_H * 4;
-    if (hal_mem_alloc(ion_dev, &dc.mem_handle, fb_bytes, 0x400, 0, 0x17) != 0) {
-        fprintf(stderr, "hal_mem_alloc failed\n");
+    if (hal_mem_alloc(ion_dev, &dc.mem_handle, fb_bytes, 0x400, 0, g_ion_flags) != 0) {
+        fprintf(stderr, "hal_mem_alloc failed (flags=0x%x)\n", g_ion_flags);
         return 3;
     }
     void *fb_virt = NULL;
@@ -1977,6 +2089,9 @@ int main(int argc, char **argv) {
         g_yplane = dc.yuv;
         fill_fb_desc_nv12(dc.fb_desc, dc.mem_handle);
     } else {
+        uint32_t *p32 = (uint32_t *)fb_virt;
+        size_t n32 = (size_t)FB_W * FB_H;
+        for (size_t i = 0; i < n32; i++) p32[i] = 0xFF000000u;
         fill_fb_desc(dc.fb_desc, dc.mem_handle, fb_bytes);
     }
     dc.fb_b = NULL;
@@ -1986,7 +2101,7 @@ int main(int argc, char **argv) {
     {
         void *fb2_virt = NULL;
         if (g_async_disp &&
-            hal_mem_alloc(ion_dev, &dc.mem_handle_b, fb_bytes, 0x400, 0, 0x17) == 0 &&
+            hal_mem_alloc(ion_dev, &dc.mem_handle_b, fb_bytes, 0x400, 0, g_ion_flags) == 0 &&
             hal_mem_map(dc.mem_handle_b, &fb2_virt) == 0 && fb2_virt) {
             dc.fb_b = (uint32_t *)fb2_virt;
             if (yuv_mode) {
@@ -2004,7 +2119,8 @@ int main(int argc, char **argv) {
             dc.yuv_b = NULL;
         }
     }
-    printf("DISPLAY READY plane=%d fb=%p phys=0x%08x double=%d\n", dc.plane_id, fb_virt, fb_phys, dc.async);
+    printf("DISPLAY READY plane=%d fb=%p phys=0x%08x double=%d ion_flags=0x%x\n",
+           dc.plane_id, fb_virt, fb_phys, dc.async, g_ion_flags);
     fflush(stdout);
 
     // -shadow: a cacheable ION ring of four 60 KB subframes plus an LLI scratch
@@ -2321,6 +2437,8 @@ int main(int argc, char **argv) {
         free(g_sim_ring);
         free(g_sim_data);
     } else {
+        if (g_kmod_map) munmap((void *)g_kmod_map, KMOD_MAP_LEN);
+        if (g_kmod_fd >= 0) close(g_kmod_fd);
         munmap((void *)ring_map, RING_MAP_LEN);
         close(mem_fd);
     }

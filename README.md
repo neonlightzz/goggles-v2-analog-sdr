@@ -151,6 +151,14 @@ finding that made it possible.
 | `-nv21` | Swap U/V in the NV12 blit (use if red/blue look reversed) |
 | `-bw` | Start in black and white |
 | `-sharp` | Weave both half-frames: a bit more detail, but jagged edges on motion |
+| `-bob` | Smooth bob view (default) |
+| `-prog` / `-288p` | Progressive full-field decode (288 PAL / 240 NTSC rows, bilinear upscale, no weave comb on progressive FPV cameras) |
+| `-steady` | Complete-frame reconstructor (~25 FPS PAL / ~30 FPS NTSC, ~29 ms latency): decouples real-time decode from quarter-pixel H+V bilinear RGBA render, adds PAL 1H chroma averaging, 3-channel RGB streak killer, feathered hole seams, L2 cache flush, and RF squelch |
+| `-small` / `-full` | Centered 540×405 1:1 window vs full-height 1080×810 display |
+| `-squelch <rms>` | RF RMS squelch threshold to drop idle/pause static (default `450` in live `-steady`, `5` otherwise) |
+| `-kmod <dev>` / `-nokmod` | Optional cached `/dev/sdrring` ring reader (falls back cleanly to `/dev/mem` when absent) |
+| `-chain 0\|1` | Select RX antenna chain (`0` = `0xFAD76780`, `1` = `0xFADD0780`) |
+| `-ionuncached` | Allocate ION display buffer uncached (`flags=0x01`, implies `-nosync`) |
 | `-native` | Decode **every** field line into a true 2× weave (576 PAL / 480 NTSC rows): field 1 on even rows, field 2 on odd rows. Full vertical resolution at native field rate; use `-yuv` for the lowest-cost output |
 | `-budget <n>` | Max lines decoded per field (0 = attempt every line) |
 | `-acqthr <n>` | Add an offset to the adaptive acquisition threshold (default 0; useful for unusually weak/strong signals) |
@@ -168,6 +176,13 @@ For maximum fidelity on a real NTSC transmitter on R8, use the DMA shadow ring
 ```
 
 The conservative passive-watch alternative is `-F -yuv -nosync -W -ntsc -c 8`.
+For the complete-frame bilinear RGBA reconstructor (still-frame / smooth playback POC, supports both PAL and NTSC):
+
+```sh
+./run_analog.sh -F -W -steady -c 8          # PAL (~25 fps)
+./run_analog.sh -F -W -steady -ntsc -c 8    # NTSC (~30 fps)
+```
+
 `run_analog.sh` with no arguments starts the PAL defaults (`-F -W`).
 
 Without `-F`, the program uses its original burst decoder, and without `-W` it uses the radio's scan command (`0x09/0x66`) instead of watch mode. Both are kept for comparison; the defaults are better.

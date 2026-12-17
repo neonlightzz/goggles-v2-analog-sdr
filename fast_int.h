@@ -19,7 +19,7 @@
 // but a weak signal or a low-deviation camera gives ~3400 (0.33 rad) on every line and
 // then fi_measure rejects the whole picture. Anything above noise is worth decoding.
 #define FI_SYNCH_MIN 2200
-#define FI_SYNCH_MAX 13038
+#define FI_SYNCH_MAX 18000
 
 typedef struct { int sync, bp, sync_h; int edge; int edge_found; int32_t bur_c, bur_s; } fi_meas_t;
 typedef struct {
@@ -173,7 +173,19 @@ static __attribute__((unused)) void fi_fm_1x(const int16_t *iq, int16_t *fm, int
     int16x8_t prev = fi_vatan2(vdupq_n_s16(vgetq_lane_s16(z0.val[1], 0)),
                                vdupq_n_s16(vgetq_lane_s16(z0.val[0], 0)));
     const int16_t *p = iq + 2;
-    for (int i = 0; i < n; i += 16) {
+    int npf = n - 128;
+    int i = 0;
+    for (; i < npf; i += 16) {
+        __builtin_prefetch((const char *)(p + 2 * i) + 512);
+        int16x8x2_t z = vld2q_s16(p + 2 * i);
+        int16x8x2_t w = vld2q_s16(p + 2 * i + 16);
+        int16x8_t a = fi_vatan2(z.val[1], z.val[0]);
+        int16x8_t b = fi_vatan2(w.val[1], w.val[0]);
+        vst1q_s16(fm + i, vsubq_s16(a, vextq_s16(prev, a, 7)));
+        vst1q_s16(fm + i + 8, vsubq_s16(b, vextq_s16(a, b, 7)));
+        prev = b;
+    }
+    for (; i < n; i += 16) {
         int16x8x2_t z = vld2q_s16(p + 2 * i);
         int16x8x2_t w = vld2q_s16(p + 2 * i + 16);
         int16x8_t a = fi_vatan2(z.val[1], z.val[0]);
@@ -188,7 +200,21 @@ static __attribute__((unused)) void fi_fm_2x(const int16_t *iq30, int16_t *fm, i
     int16_t I0 = (int16_t)(iq30[0] + iq30[2]), Q0 = (int16_t)(iq30[1] + iq30[3]);
     int16x8_t prev = fi_vatan2(vdupq_n_s16(Q0), vdupq_n_s16(I0));
     const int16_t *p = iq30 + 4;
-    for (int i = 0; i < n; i += 16) {
+    int npf = n - 64;
+    int i = 0;
+    for (; i < npf; i += 16) {
+        const char *q = (const char *)(p + 4 * i);
+        __builtin_prefetch(q + 512);
+        __builtin_prefetch(q + 576);
+        int16x8x4_t z = vld4q_s16(p + 4 * i);
+        int16x8x4_t w = vld4q_s16(p + 4 * i + 32);
+        int16x8_t a = fi_vatan2(vaddq_s16(z.val[1], z.val[3]), vaddq_s16(z.val[0], z.val[2]));
+        int16x8_t b = fi_vatan2(vaddq_s16(w.val[1], w.val[3]), vaddq_s16(w.val[0], w.val[2]));
+        vst1q_s16(fm + i, vsubq_s16(a, vextq_s16(prev, a, 7)));
+        vst1q_s16(fm + i + 8, vsubq_s16(b, vextq_s16(a, b, 7)));
+        prev = b;
+    }
+    for (; i < n; i += 16) {
         int16x8x4_t z = vld4q_s16(p + 4 * i);
         int16x8x4_t w = vld4q_s16(p + 4 * i + 32);
         int16x8_t a = fi_vatan2(vaddq_s16(z.val[1], z.val[3]), vaddq_s16(z.val[0], z.val[2]));
