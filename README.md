@@ -2,6 +2,8 @@
 
 **A proof of concept that turns the stock DJI FPV Goggles V2 into a 5.8 GHz analog (PAL/NTSC) FPV receiver, with no extra hardware.**
 
+**A working concept here https://github.com/neonlightzz/tinkerv2**
+
 The goggles' digital radio is put in a passive listen-only mode. The raw radio samples it captures are read straight from RAM, and the goggles' own ARM processor demodulates and decodes them into live analog video on the goggles' screen.
 
 It works: live colour video from an ordinary analog VTX, decoded entirely in software on one ARM Cortex-A7 core. It is still a proof of concept, not a finished product, and help is welcome (see [Contributing](#contributing)).
